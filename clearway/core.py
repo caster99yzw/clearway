@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ RULE_SETS = {
     "geosite-cn": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
     "geoip-cn": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
 }
+TEST_URL = "https://www.gstatic.com/generate_204"
+TEST_TIMEOUT_MS = 8000
 
 
 class CoreError(RuntimeError):
@@ -93,7 +96,7 @@ class Core:
                 "type": "urltest",
                 "tag": "proxy",
                 "outbounds": node_tags,
-                "url": "https://www.gstatic.com/generate_204",
+                "url": TEST_URL,
                 "interval": "5m",
                 "tolerance": 50,
             },
@@ -199,6 +202,41 @@ class Core:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+
+    def api_get(self, path: str, timeout: float = 2.0) -> dict[str, Any] | None:
+        """调用内核的 Clash API；内核没响应时返回 None。"""
+        base = f"http://{self.cfg['clash_api']['address']}"
+        headers = {}
+        secret = self.cfg["clash_api"].get("secret", "")
+        if secret:
+            headers["Authorization"] = f"Bearer {secret}"
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(base + path, headers=headers), timeout=timeout
+            ) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None
+        return data if isinstance(data, dict) else {}
+
+    def describe(self, tag: str) -> str:
+        """把内核里的节点标签（node-4）换成 nodes.json 里的名字，便于辨认。"""
+        index = int(tag.removeprefix("node-")) - 1 if tag.startswith("node-") else -1
+        if 0 <= index < len(self.nodes) and self.nodes[index].get("name"):
+            return str(self.nodes[index]["name"])
+        return tag
+
+    def current_node(self) -> dict[str, Any]:
+        """当前自动选中的节点：{"tag", "name", "delay"}；内核未运行时为空。"""
+        if not self.running_pid():
+            return {}
+        group = self.api_get("/proxies/proxy") or {}
+        tag = str(group.get("now") or "")
+        delay = next(
+            (h.get("delay") for h in reversed(group.get("history") or []) if h.get("delay")),
+            None,
+        )
+        return {"tag": tag, "name": self.describe(tag) if tag else "", "delay": delay}
 
     def running_pid(self) -> int | None:
         if not self.pid_path.exists():

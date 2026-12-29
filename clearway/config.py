@@ -29,7 +29,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "route": {
         "mode": "split",
-        "process_rules": [{"process": ["svchost.exe"], "outbound": "direct"}],
+        "process_rules": [
+            {"process": ["svchost.exe"], "outbound": "direct"},
+            {"process": ["Trae CN.exe"], "outbound": "direct"},
+        ],
     },
     "jms": {"service_id": "", "counter_url": ""},
     "remind": {

@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from .attribution import Attribution
 from .config import load_config
-from .core import Core, CoreError
+from .core import TEST_TIMEOUT_MS, TEST_URL, Core, CoreError
 from .remind import Reminder
 from .traffic import Traffic
 
@@ -41,15 +41,36 @@ class App:
         self.on_quit()
         return True, "Clearway 正在关闭"
 
+    def refresh_proxy(self) -> tuple[bool, str]:
+        """让内核立刻重新测速，并自动切换到延迟最低的节点。"""
+        if not self.core.running_pid():
+            return False, "代理未运行，请先启动代理"
+        result = self.core.api_get(
+            f"/group/proxy/delay?timeout={TEST_TIMEOUT_MS}&url={TEST_URL}", timeout=60
+        )
+        if result is None:
+            return False, "测速失败，内核接口没有响应"
+        node = self.core.current_node()
+        if not node.get("name"):
+            return False, "测速已完成，但读取当前节点失败"
+        delay = f"（{node['delay']} ms）" if node.get("delay") else ""
+        return True, f"已重新测速，切换到最快的节点：{node['name']}{delay}"
+
     def state(self) -> dict[str, Any]:
         pid = self.core.running_pid()
         snap = self.attr.snapshot(core_running=pid is not None)
         return {
             "core": {"running": pid is not None, "pid": pid},
             "api_ok": snap.api_ok,
+            "node": self.core.current_node(),
             "remind": self.reminder.state(),
             "traffic": self.traffic.state(),
-            "totals": {"proxied": snap.total_proxied, "direct": snap.total_direct},
+            "totals": {
+                "proxied": snap.total_proxied,
+                "direct": snap.total_direct,
+                "up_rate": snap.total_up_rate,
+                "down_rate": snap.total_down_rate,
+            },
             "watchlist": self.attr.watchlist,
             "procs": [
                 {
@@ -58,6 +79,8 @@ class App:
                     "proxied": st.proxied,
                     "direct": st.direct,
                     "running": st.running,
+                    "up_rate": st.up_rate,
+                    "down_rate": st.down_rate,
                 }
                 for st in snap.procs
             ],
@@ -71,6 +94,9 @@ class App:
                     "via": "proxy" if c.via_proxy else "direct",
                     "up": c.up,
                     "down": c.down,
+                    "metered": c.metered,
+                    "up_rate": c.up_rate,
+                    "down_rate": c.down_rate,
                     "chain": c.chain,
                     "rule": c.rule,
                 }
@@ -139,6 +165,10 @@ def _make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/api/core/stop":
                 ok, message = app.stop_core()
+                self._json({"ok": ok, "message": message})
+                return
+            if path == "/api/proxy/refresh":
+                ok, message = app.refresh_proxy()
                 self._json({"ok": ok, "message": message})
                 return
             if path == "/api/app/quit":

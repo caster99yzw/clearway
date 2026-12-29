@@ -15,7 +15,8 @@
   "route": {
     "mode": "split",
     "process_rules": [
-      { "process": ["svchost.exe"], "outbound": "direct" }
+      { "process": ["svchost.exe"], "outbound": "direct" },
+      { "process": ["Trae CN.exe"], "outbound": "direct" }
     ]
   },
   "jms": {

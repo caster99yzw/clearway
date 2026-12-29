@@ -33,6 +33,9 @@ button{font:inherit; color:inherit; cursor:pointer}
 .logo{width:10px; height:10px; border-radius:50%; background:var(--proxy); box-shadow:0 0 0 4px rgba(52,211,153,.15)}
 .name{font-weight:600; letter-spacing:.2px}
 .state{display:flex; align-items:center; gap:8px; color:var(--muted); font-size:13px}
+.speed{margin-left:12px; color:var(--text); white-space:nowrap; font-variant-numeric:tabular-nums}
+.speed .dn{margin-left:14px}
+.dir{font-size:12px; color:var(--faint)}
 .dot{width:8px; height:8px; border-radius:50%; background:var(--faint)}
 .dot.on{background:var(--proxy)}
 .dot.off{background:var(--direct)}
@@ -45,6 +48,11 @@ button{font:inherit; color:inherit; cursor:pointer}
 .btn.primary{background:var(--proxy); color:#06281c; border-color:transparent; font-weight:600}
 .btn.danger{color:#f08a80; border-color:rgba(232,70,58,.35); background:transparent}
 .btn.danger:hover{border-color:rgba(232,70,58,.6)}
+.btn.icon{padding:7px 9px; display:inline-flex; align-items:center}
+.btn.icon svg{display:block}
+.btn.icon.busy svg{animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+.node{color:var(--muted); white-space:nowrap; font-variant-numeric:tabular-nums}
 
 .dlg{
   background:var(--panel); color:var(--text); border:1px solid var(--line);
@@ -98,14 +106,20 @@ input[type=search]:focus{border-color:rgba(255,255,255,.2)}
 .app.off .app-name{color:var(--faint)}
 
 .detail{flex:1; overflow:auto; padding:6px 14px 14px}
-table{width:100%; border-collapse:collapse; font-size:13px}
+table{width:100%; border-collapse:collapse; table-layout:fixed; font-size:13px}
+col.c-target{width:26%} col.c-via{width:12%} col.c-chain{width:19%} col.c-rule{width:19%} col.c-up,col.c-down{width:12%}
 th{
-  text-align:left; font-weight:500; color:var(--muted); font-size:12px;
-  padding:8px 8px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--panel);
+  text-align:left; font-weight:500; color:var(--muted); font-size:12px; white-space:nowrap;
+  padding:10px 12px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--panel);
 }
-td{padding:8px; border-bottom:1px solid rgba(255,255,255,.04); vertical-align:top}
-td.num{text-align:right; font-variant-numeric:tabular-nums; color:var(--muted)}
-.tag{display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px}
+th.num{text-align:right}
+td{padding:10px 12px; border-bottom:1px solid rgba(255,255,255,.05); vertical-align:top; word-break:break-all; line-height:1.45}
+tbody tr:hover td{background:rgba(255,255,255,.025)}
+td.num{text-align:right; font-variant-numeric:tabular-nums}
+.rate{color:var(--text)}
+.rate.idle{color:var(--faint)}
+.cell-sub{margin-top:2px; font-size:12px; color:var(--faint); font-variant-numeric:tabular-nums}
+.tag{display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; white-space:nowrap}
 .tag.proxy{color:var(--proxy); background:rgba(52,211,153,.12)}
 .tag.direct{color:var(--muted); background:rgba(255,255,255,.06)}
 .host{font-weight:500}
@@ -122,10 +136,13 @@ td.num{text-align:right; font-variant-numeric:tabular-nums; color:var(--muted)}
 <body>
 <header class="top">
   <div class="brand"><span class="logo"></span><span class="name">Clearway</span></div>
-  <div class="state"><span id="core-dot" class="dot"></span><span id="core-text">检测中…</span></div>
+  <div class="state"><span id="core-dot" class="dot"></span><span id="core-text">检测中…</span><span id="speed" class="speed"></span><span id="node" class="node"></span></div>
   <div class="actions">
     <button id="btn-start" class="btn primary">启动代理</button>
     <button id="btn-stop" class="btn">停止代理</button>
+    <button id="btn-refresh" class="btn icon" title="重新测速，切换到最快的节点" aria-label="重新测速，切换到最快的节点">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+    </button>
     <button id="btn-quit" class="btn danger">强制关闭</button>
   </div>
 </header>
@@ -184,6 +201,10 @@ function fmtBytes(n){
   return n.toFixed(i ? 1 : 0) + ' ' + u[i];
 }
 
+function fmtRate(n){
+  return n > 0 ? fmtBytes(n) + '/s' : '0 B/s';
+}
+
 function toast(msg){
   const el = $('toast');
   el.textContent = msg;
@@ -204,6 +225,12 @@ function renderHeader(){
   const apiText = d.api_ok ? 'Clash API 可用' : 'Clash API 不可用';
   $('core-text').textContent =
     (d.core.running ? `代理运行中 · pid ${d.core.pid}` : '代理未运行') + ' · ' + apiText;
+  $('speed').innerHTML =
+    `<span><span class="dir">↑</span>${fmtRate(d.totals.up_rate)}</span><span class="dn"><span class="dir">↓</span>${fmtRate(d.totals.down_rate)}</span>`;
+  const n = d.node || {};
+  $('node').textContent = n.name
+    ? `当前节点 ${n.name}${n.delay ? ' · ' + n.delay + ' ms' : ''}`
+    : '';
   $('kpi-proxied').textContent = d.totals.proxied;
   $('kpi-direct').textContent = d.totals.direct;
   $('kpi-apps').textContent = d.procs.filter(p => p.pids > 0).length;
@@ -229,7 +256,7 @@ function renderApps(){
     const kind = kindOf(p);
     const li = document.createElement('li');
     li.className = 'app' + (kind === 'off' ? ' off' : '') + (S.selected === p.name ? ' sel' : '');
-    li.onclick = () => { S.selected = p.name; render(); };
+    li.dataset.name = p.name;
     const meta = kind === 'off'
       ? '未运行'
       : `${p.proxied} 代理 / ${p.direct} 直连`;
@@ -262,7 +289,8 @@ function renderDetail(){
     box.innerHTML = '<div class="empty">没有运行，自然也没有连接</div>';
     return;
   }
-  $('detail-sub').textContent = `${conns.length} 条连接 · 走代理 ${proc.proxied} · 直连 ${proc.direct}`;
+  $('detail-sub').textContent =
+    `${conns.length} 条连接 · 走代理 ${proc.proxied} · 直连 ${proc.direct} · ↑ ${fmtRate(proc.up_rate)} · ↓ ${fmtRate(proc.down_rate)}`;
   if(!conns.length){
     box.innerHTML = '<div class="empty">当前没有活跃连接</div>';
     return;
@@ -273,11 +301,12 @@ function renderDetail(){
       <td><span class="tag ${c.via}">${c.via === 'proxy' ? '走代理' : '直连'}</span></td>
       <td class="mono"></td>
       <td class="mono"></td>
-      <td class="num">${fmtBytes(c.up)}</td>
-      <td class="num">${fmtBytes(c.down)}</td>
+      <td class="num"><div><span class="dir">↑</span> <span class="rate"></span></div><div class="cell-sub"></div></td>
+      <td class="num"><div><span class="dir">↓</span> <span class="rate"></span></div><div class="cell-sub"></div></td>
     </tr>`).join('');
   box.innerHTML = `<table>
-    <thead><tr><th>目标</th><th>方式</th><th>链路</th><th>规则</th><th>上行</th><th>下行</th></tr></thead>
+    <colgroup><col class="c-target"><col class="c-via"><col class="c-chain"><col class="c-rule"><col class="c-up"><col class="c-down"></colgroup>
+    <thead><tr><th>目标</th><th>方式</th><th>链路</th><th>规则</th><th class="num">上行</th><th class="num">下行</th></tr></thead>
     <tbody>${rows}</tbody></table>`;
 
   const trs = box.querySelectorAll('tbody tr');
@@ -287,6 +316,12 @@ function renderDetail(){
     tds[0].querySelector('.mono').textContent = c.host ? c.remote : '';
     tds[2].textContent = c.chain || '—';
     tds[3].textContent = c.rule || '—';
+    [[c.up_rate, c.up], [c.down_rate, c.down]].forEach(([rate, total], n) => {
+      const cell = tds[4 + n];
+      cell.querySelector('.rate').textContent = c.metered ? fmtRate(rate) : '—';
+      cell.querySelector('.rate').classList.toggle('idle', !rate);
+      cell.querySelector('.cell-sub').textContent = c.metered ? fmtBytes(total) : '';
+    });
   });
 }
 
@@ -341,10 +376,32 @@ async function post(path){
 
 $('btn-start').onclick = () => post('/api/core/start');
 $('btn-stop').onclick = () => post('/api/core/stop');
+$('btn-refresh').onclick = async () => {
+  const btn = $('btn-refresh');
+  if(btn.classList.contains('busy')) return;
+  btn.classList.add('busy');
+  btn.disabled = true;
+  try{
+    const res = await fetch('/api/proxy/refresh', {method:'POST'});
+    const data = await res.json();
+    toast(data.message || (data.ok ? '已重新测速' : '测速失败'));
+  }catch(err){
+    toast('服务已停止');
+  }
+  btn.classList.remove('busy');
+  btn.disabled = false;
+  tick();
+};
 $('btn-quit').onclick = () => $('quit-dialog').showModal();
 $('btn-quit-cancel').onclick = () => $('quit-dialog').close();
 $('btn-quit-ok').onclick = () => { $('quit-dialog').close(); post('/api/app/quit'); };
 $('search').oninput = e => { S.query = e.target.value; renderApps(); };
+// 点到某个应用就选中它；点到列表的空白处就取消选中
+$('apps').onclick = e => {
+  const item = e.target.closest('.app');
+  S.selected = item ? item.dataset.name : null;
+  render();
+};
 $('chips').onclick = e => {
   const btn = e.target.closest('.chip');
   if(!btn) return;

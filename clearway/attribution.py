@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import time
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
@@ -17,6 +18,8 @@ from . import winapi
 from .config import load_config
 
 MAX_CONNS = 400
+# 两次采样间隔超出这个范围就不计算速度（间隔太长说明不是连续轮询，差值没有意义）
+MAX_RATE_INTERVAL = 15.0
 
 
 @dataclass
@@ -26,6 +29,8 @@ class ProcStatus:
     proxied: int = 0
     direct: int = 0
     running: bool = True
+    up_rate: float = 0.0
+    down_rate: float = 0.0
 
     @property
     def via_proxy(self) -> bool:
@@ -44,6 +49,9 @@ class ConnStatus:
     down: int
     chain: str
     rule: str
+    metered: bool = False
+    up_rate: float = 0.0
+    down_rate: float = 0.0
 
 
 @dataclass
@@ -54,6 +62,8 @@ class Snapshot:
     conns: list[ConnStatus]
     total_proxied: int
     total_direct: int
+    total_up_rate: float = 0.0
+    total_down_rate: float = 0.0
 
 
 def _to_int(value: Any) -> int:
@@ -79,6 +89,8 @@ class Attribution:
         self.api_secret = api.get("secret", "")
         self.mixed_port = int(self.cfg["inbounds"]["mixed_port"])
         self.watchlist = [w.lower() for w in self.cfg["panel"].get("watchlist", [])]
+        self._last_bytes: dict[tuple[int, str, str], tuple[int, int]] = {}
+        self._last_time: float | None = None
 
     def _fetch_api(self) -> list[dict[str, Any]] | None:
         req = urllib.request.Request(self.api_url)
@@ -109,6 +121,7 @@ class Attribution:
             }
             dst_ip = meta.get("destinationIP") or ""
             dst_port = _to_int(meta.get("destinationPort"))
+            info["metered"] = True
             if dst_ip and dst_port:
                 by_dst[(dst_ip, dst_port)] = info
             src_port = _to_int(meta.get("sourcePort"))
@@ -175,6 +188,7 @@ class Attribution:
                         via_proxy=via,
                         up=info["up"],
                         down=info["down"],
+                        metered=bool(info.get("metered")),
                         chain=info["chain"],
                         rule=info["rule"],
                     )
@@ -183,6 +197,30 @@ class Attribution:
         for watched in self.watchlist:
             if watched not in agg:
                 agg[watched] = ProcStatus(name=watched, running=False)
+
+        # 速度 = 本次与上次采样的字节差 / 时间差；只有内核记录了字节数的连接才算得出来
+        now = time.monotonic()
+        elapsed = now - self._last_time if self._last_time is not None else None
+        fresh = elapsed is not None and 0 < elapsed <= MAX_RATE_INTERVAL
+        current: dict[tuple[int, str, str], tuple[int, int]] = {}
+        total_up_rate = total_down_rate = 0.0
+        for item in details:
+            key = (item.pid, item.local, item.remote)
+            if not item.metered:
+                continue
+            current[key] = (item.up, item.down)
+            previous = self._last_bytes.get(key)
+            if fresh and previous:
+                item.up_rate = max(0.0, item.up - previous[0]) / elapsed
+                item.down_rate = max(0.0, item.down - previous[1]) / elapsed
+                total_up_rate += item.up_rate
+                total_down_rate += item.down_rate
+                owner = agg.get(item.proc.lower())
+                if owner:
+                    owner.up_rate += item.up_rate
+                    owner.down_rate += item.down_rate
+        self._last_bytes = current
+        self._last_time = now
 
         def sort_key(status: ProcStatus) -> tuple[int, int, int, str]:
             in_watch = 0 if status.name.lower() in self.watchlist else 1
@@ -195,4 +233,6 @@ class Attribution:
             conns=details,
             total_proxied=total_proxied,
             total_direct=total_direct,
+            total_up_rate=total_up_rate,
+            total_down_rate=total_down_rate,
         )
