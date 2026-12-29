@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
 from .attribution import Attribution
-from .config import load_config
+from .config import load_config, save_route_node
 from .core import TEST_TIMEOUT_MS, TEST_URL, Core, CoreError
 from .remind import Reminder
 from .traffic import Traffic
@@ -45,6 +46,16 @@ class App:
         """让内核立刻重新测速，并自动切换到延迟最低的节点。"""
         if not self.core.running_pid():
             return False, "代理未运行，请先启动代理"
+        tag = self.core.proxy_tag()
+        if tag != "proxy":
+            result = self.core.api_get(
+                f"/proxies/{tag}/delay?timeout={TEST_TIMEOUT_MS}&url={TEST_URL}", timeout=60
+            )
+            node = self.core.current_node()
+            delay = f"（{node['delay']} ms）" if node.get("delay") else ""
+            if result is None or not node.get("name"):
+                return False, "测速失败，内核接口没有响应"
+            return True, f"当前为手动指定的节点：{node['name']}{delay}。选择“自动选择”可恢复自动测速"
         result = self.core.api_get(
             f"/group/proxy/delay?timeout={TEST_TIMEOUT_MS}&url={TEST_URL}", timeout=60
         )
@@ -56,6 +67,58 @@ class App:
         delay = f"（{node['delay']} ms）" if node.get("delay") else ""
         return True, f"已重新测速，切换到最快的节点：{node['name']}{delay}"
 
+    def node_list(self) -> dict[str, Any]:
+        """可选节点及其最近一次测得的延迟。"""
+        nodes = []
+        for index, node in enumerate(self.core.nodes, start=1):
+            tag = f"node-{index}"
+            info = self.core.api_get(f"/proxies/{tag}") or {}
+            nodes.append(
+                {
+                    "tag": tag,
+                    "name": str(node.get("name") or tag),
+                    "delay": self.core._last_delay(info),
+                }
+            )
+        # 固定节点后内核不再定期测速，没有延迟记录的节点现测一次，否则列表里全是「—」
+        pending = [n for n in nodes if n["delay"] is None]
+        if pending and self.core.running_pid():
+            with ThreadPoolExecutor(len(pending)) as pool:
+                delays = list(pool.map(self._test_node, [n["tag"] for n in pending]))
+            for node, delay in zip(pending, delays):
+                node["delay"] = delay
+        return {
+            "selected": str(self.cfg["route"].get("node") or ""),
+            "running": self.core.running_pid() is not None,
+            "nodes": [{"name": n["name"], "delay": n["delay"]} for n in nodes],
+        }
+
+    def _test_node(self, tag: str) -> int | None:
+        result = self.core.api_get(
+            f"/proxies/{tag}/delay?timeout={TEST_TIMEOUT_MS}&url={TEST_URL}",
+            timeout=TEST_TIMEOUT_MS / 1000 + 3,
+        ) or {}
+        return result.get("delay") or None
+
+    def select_node(self, name: str) -> tuple[bool, str]:
+        """指定节点（空字符串 = 自动选择）；代理在运行时自动重启以生效。"""
+        valid = {str(node.get("name") or "") for node in self.core.nodes}
+        if name and name not in valid:
+            return False, "没有这个节点"
+        if name == str(self.cfg["route"].get("node") or ""):
+            return True, f"当前已是{'节点 ' + name if name else '自动选择'}，无需切换"
+        self.cfg["route"]["node"] = name
+        save_route_node(name)
+        if not self.core.running_pid():
+            return True, f"已选择{('节点 ' + name) if name else '自动选择'}，下次启动代理时生效"
+        self.core.stop()
+        try:
+            self.core.start()
+        except (CoreError, FileNotFoundError) as exc:
+            return False, f"已选择节点，但代理重启失败：{exc}"
+        target = f"节点 {name}" if name else "自动选择"
+        return True, f"已切换到{target}，代理已重启"
+
     def state(self) -> dict[str, Any]:
         pid = self.core.running_pid()
         snap = self.attr.snapshot(core_running=pid is not None)
@@ -63,6 +126,7 @@ class App:
             "core": {"running": pid is not None, "pid": pid},
             "api_ok": snap.api_ok,
             "node": self.core.current_node(),
+            "selected_node": str(self.cfg["route"].get("node") or ""),
             "remind": self.reminder.state(),
             "traffic": self.traffic.state(),
             "totals": {
@@ -147,6 +211,9 @@ def _make_handler(app: App) -> type[BaseHTTPRequestHandler]:
             if path == "/api/state":
                 self._json(app.state())
                 return
+            if path == "/api/nodes":
+                self._json(app.node_list())
+                return
             if path.startswith("/static/"):
                 target = (WEB_DIR / path.removeprefix("/static/")).resolve()
                 if WEB_DIR in target.parents and target.is_file():
@@ -159,6 +226,15 @@ def _make_handler(app: App) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/api/node/select":
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                except ValueError:
+                    body = {}
+                ok, message = app.select_node(str(body.get("name") or ""))
+                self._json({"ok": ok, "message": message})
+                return
             if path == "/api/core/start":
                 ok, message = app.start_core()
                 self._json({"ok": ok, "message": message}, 200 if ok else 400)

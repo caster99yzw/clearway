@@ -54,6 +54,23 @@ button{font:inherit; color:inherit; cursor:pointer}
 @keyframes spin{to{transform:rotate(360deg)}}
 .node{color:var(--muted); white-space:nowrap; font-variant-numeric:tabular-nums}
 
+.split{position:relative; display:inline-flex}
+.split .btn:first-child{border-radius:var(--radius) 0 0 var(--radius)}
+.split .caret{padding:7px 8px; border-radius:0 var(--radius) var(--radius) 0; margin-left:-1px}
+.split .caret svg{display:block}
+.menu{
+  position:absolute; top:calc(100% + 6px); left:0; min-width:250px; z-index:20;
+  background:var(--raised); border:1px solid var(--line); border-radius:var(--radius);
+  padding:6px; box-shadow:0 12px 32px rgba(0,0,0,.45);
+}
+.menu-item{
+  display:flex; align-items:center; justify-content:space-between; gap:18px;
+  padding:7px 10px; border-radius:6px; cursor:pointer; font-size:13px; white-space:nowrap;
+}
+.menu-item:hover{background:rgba(255,255,255,.06)}
+.menu-item .delay{color:var(--muted); font-variant-numeric:tabular-nums}
+.menu-item.sel{color:var(--proxy)}
+
 .dlg{
   background:var(--panel); color:var(--text); border:1px solid var(--line);
   border-radius:var(--radius); padding:20px 22px 18px; width:360px;
@@ -138,7 +155,13 @@ td.num{text-align:right; font-variant-numeric:tabular-nums}
   <div class="brand"><span class="logo"></span><span class="name">Clearway</span></div>
   <div class="state"><span id="core-dot" class="dot"></span><span id="core-text">检测中…</span><span id="speed" class="speed"></span><span id="node" class="node"></span></div>
   <div class="actions">
-    <button id="btn-start" class="btn primary">启动代理</button>
+    <div class="split">
+      <button id="btn-start" class="btn primary">启动代理</button>
+      <button id="btn-node" class="btn primary caret" title="选择节点" aria-label="选择节点">
+        <svg viewBox="0 0 12 12" width="12" height="12"><path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      <div id="node-menu" class="menu" hidden></div>
+    </div>
     <button id="btn-stop" class="btn">停止代理</button>
     <button id="btn-refresh" class="btn icon" title="重新测速，切换到最快的节点" aria-label="重新测速，切换到最快的节点">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
@@ -229,7 +252,7 @@ function renderHeader(){
     `<span><span class="dir">↑</span>${fmtRate(d.totals.up_rate)}</span><span class="dn"><span class="dir">↓</span>${fmtRate(d.totals.down_rate)}</span>`;
   const n = d.node || {};
   $('node').textContent = n.name
-    ? `当前节点 ${n.name}${n.delay ? ' · ' + n.delay + ' ms' : ''}`
+    ? `${n.pinned ? '指定节点' : '当前节点'} ${n.name}${n.delay ? ' · ' + n.delay + ' ms' : ''}`
     : '';
   $('kpi-proxied').textContent = d.totals.proxied;
   $('kpi-direct').textContent = d.totals.direct;
@@ -374,8 +397,48 @@ async function post(path){
   tick();
 }
 
+async function postJson(path, body){
+  try{
+    const res = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const data = await res.json();
+    toast(data.message || (data.ok ? '完成' : '失败'));
+  }catch(err){
+    toast('服务已停止');
+  }
+  tick();
+}
+
 $('btn-start').onclick = () => post('/api/core/start');
 $('btn-stop').onclick = () => post('/api/core/stop');
+$('btn-node').onclick = async e => {
+  e.stopPropagation();
+  const menu = $('node-menu');
+  if(!menu.hidden){ menu.hidden = true; return; }
+  menu.hidden = false;
+  menu.innerHTML = '<div class="menu-item">正在测速…</div>';
+  let data;
+  try{
+    data = await (await fetch('/api/nodes', {cache:'no-store'})).json();
+  }catch(err){
+    menu.innerHTML = '<div class="menu-item">读取节点失败</div>';
+    return;
+  }
+  const item = (name, label, delay, selected) =>
+    `<div class="menu-item${selected ? ' sel' : ''}" data-name="${name}"><span>${label}</span><span class="delay">${delay}</span></div>`;
+  menu.innerHTML =
+    item('', '自动选择（最快）', data.running ? '' : '未运行', data.selected === '')
+    + data.nodes.map(n => item(n.name, n.name, n.delay ? n.delay + ' ms' : '—', data.selected === n.name)).join('');
+};
+$('node-menu').onclick = e => {
+  e.stopPropagation();
+  const it = e.target.closest('.menu-item');
+  if(!it || it.dataset.name === undefined) return;
+  $('node-menu').hidden = true;
+  postJson('/api/node/select', {name: it.dataset.name});
+};
+document.addEventListener('click', e => {
+  if(!e.target.closest('.split')) $('node-menu').hidden = true;
+});
 $('btn-refresh').onclick = async () => {
   const btn = $('btn-refresh');
   if(btn.classList.contains('busy')) return;

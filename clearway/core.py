@@ -90,17 +90,19 @@ class Core:
             tag = f"node-{index}"
             outbounds.append(self._node_outbound(node, tag))
             node_tags.append(tag)
-        outbounds.insert(
-            0,
-            {
-                "type": "urltest",
-                "tag": "proxy",
-                "outbounds": node_tags,
-                "url": TEST_URL,
-                "interval": "5m",
-                "tolerance": 50,
-            },
-        )
+        pinned = self.proxy_tag() != "proxy"
+        if not pinned:
+            outbounds.insert(
+                0,
+                {
+                    "type": "urltest",
+                    "tag": "proxy",
+                    "outbounds": node_tags,
+                    "url": TEST_URL,
+                    "interval": "5m",
+                    "tolerance": 50,
+                },
+            )
         outbounds.append({"type": "direct", "tag": "direct"})
 
         inb = self.cfg["inbounds"]
@@ -126,7 +128,7 @@ class Core:
 
         dns: dict[str, Any] = {
             "servers": [
-                {"tag": "dns-remote", "type": "tls", "server": "1.1.1.1", "detour": "proxy"},
+                {"tag": "dns-remote", "type": "tls", "server": "1.1.1.1", "detour": self.proxy_tag()},
                 {"tag": "dns-local", "type": "udp", "server": "223.5.5.5"},
             ],
             "final": "dns-remote",
@@ -148,7 +150,7 @@ class Core:
                 {"ip_is_private": True, "action": "route", "outbound": "direct"},
                 *process_rules,
             ],
-            "final": "proxy",
+            "final": self.proxy_tag(),
             "auto_detect_interface": True,
             "default_domain_resolver": "dns-local",
         }
@@ -163,7 +165,7 @@ class Core:
                     "type": "remote",
                     "format": "binary",
                     "url": url,
-                    "download_detour": "proxy",
+                    "download_detour": self.proxy_tag(),
                 }
                 for tag, url in RULE_SETS.items()
             ]
@@ -226,17 +228,42 @@ class Core:
             return str(self.nodes[index]["name"])
         return tag
 
+    def proxy_tag(self) -> str:
+        """流量最终交给哪个出站：手动指定节点时是那个节点本身，否则是自动测速分组。"""
+        name = str(self.cfg["route"].get("node") or "")
+        for index, node in enumerate(self.nodes, start=1):
+            if node.get("name") == name:
+                return f"node-{index}"
+        return "proxy"
+
     def current_node(self) -> dict[str, Any]:
-        """当前自动选中的节点：{"tag", "name", "delay"}；内核未运行时为空。"""
+        """当前使用的节点：{"tag", "name", "delay", "pinned"}；内核未运行时为空。"""
         if not self.running_pid():
             return {}
+        tag = self.proxy_tag()
+        if tag != "proxy":
+            info = self.api_get(f"/proxies/{tag}") or {}
+            return {
+                "tag": tag,
+                "name": self.describe(tag),
+                "delay": self._last_delay(info),
+                "pinned": True,
+            }
         group = self.api_get("/proxies/proxy") or {}
         tag = str(group.get("now") or "")
-        delay = next(
-            (h.get("delay") for h in reversed(group.get("history") or []) if h.get("delay")),
+        return {
+            "tag": tag,
+            "name": self.describe(tag) if tag else "",
+            "delay": self._last_delay(group),
+            "pinned": False,
+        }
+
+    @staticmethod
+    def _last_delay(info: dict[str, Any]) -> int | None:
+        return next(
+            (h.get("delay") for h in reversed(info.get("history") or []) if h.get("delay")),
             None,
         )
-        return {"tag": tag, "name": self.describe(tag) if tag else "", "delay": delay}
 
     def running_pid(self) -> int | None:
         if not self.pid_path.exists():
