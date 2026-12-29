@@ -1,0 +1,28 @@
+{
+  "nodes": [
+    {
+      "name": "jms-reality-1",
+      "type": "vless",
+      "server": "REPLACE_ME",
+      "server_port": 443,
+      "uuid": "REPLACE_ME",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "server_name": "REPLACE_ME",
+        "fingerprint": "chrome",
+        "reality": {
+          "public_key": "REPLACE_ME",
+          "short_id": "REPLACE_ME"
+        }
+      }
+    },
+    {
+      "name": "jms-ss-legacy",
+      "type": "shadowsocks",
+      "server": "REPLACE_ME",
+      "server_port": 12912,
+      "method": "aes-256-gcm",
+      "password": "REPLACE_ME"
+    }
+  ]
+}

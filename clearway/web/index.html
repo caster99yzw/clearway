@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<link rel="icon" href="favicon.ico">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clearway</title>
+<style>
+:root{
+  --bg:#0e1014; --panel:#151821; --raised:#1b202b; --line:rgba(255,255,255,.07);
+  --text:#e7e9ee; --muted:#8a93a3; --faint:#5b6373;
+  --proxy:#34d399; --direct:#6b7280; --off:#3a4150;
+  --radius:10px;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; background:var(--bg); color:var(--text);
+  font:14px/1.5 "Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  display:flex; flex-direction:column;
+}
+button{font:inherit; color:inherit; cursor:pointer}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:rgba(255,255,255,.12);border-radius:999px}
+::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.22)}
+
+.top{
+  display:flex; align-items:center; gap:20px;
+  padding:14px 22px; border-bottom:1px solid var(--line);
+}
+.brand{display:flex; align-items:center; gap:10px}
+.logo{width:10px; height:10px; border-radius:50%; background:var(--proxy); box-shadow:0 0 0 4px rgba(52,211,153,.15)}
+.name{font-weight:600; letter-spacing:.2px}
+.state{display:flex; align-items:center; gap:8px; color:var(--muted); font-size:13px}
+.dot{width:8px; height:8px; border-radius:50%; background:var(--faint)}
+.dot.on{background:var(--proxy)}
+.dot.off{background:var(--direct)}
+.actions{margin-left:auto; display:flex; gap:8px}
+.btn{
+  border:1px solid var(--line); background:var(--raised); color:var(--text);
+  padding:6px 14px; border-radius:var(--radius); font-size:13px;
+}
+.btn:hover{border-color:rgba(255,255,255,.18)}
+.btn.primary{background:var(--proxy); color:#06281c; border-color:transparent; font-weight:600}
+.btn.danger{color:#f08a80; border-color:rgba(232,70,58,.35); background:transparent}
+.btn.danger:hover{border-color:rgba(232,70,58,.6)}
+
+.dlg{
+  background:var(--panel); color:var(--text); border:1px solid var(--line);
+  border-radius:var(--radius); padding:20px 22px 18px; width:360px;
+  box-shadow:0 20px 60px rgba(0,0,0,.5);
+}
+.dlg::backdrop{background:rgba(0,0,0,.55)}
+.dlg-text{margin:0; font-size:15px; font-weight:600}
+.dlg-sub{margin:6px 0 0; color:var(--muted); font-size:13px}
+.dlg-actions{display:flex; justify-content:flex-end; gap:8px; margin-top:18px}
+
+main{flex:1; display:flex; flex-direction:column; min-height:0; padding:18px 22px 22px; gap:16px}
+
+.kpis{display:grid; grid-template-columns:repeat(4,1fr); gap:12px}
+.kpi{background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:14px 16px}
+.kpi-label{display:block; color:var(--muted); font-size:12px}
+.kpi-value{display:block; margin-top:6px; font-size:24px; font-weight:600; font-variant-numeric:tabular-nums}
+.kpi-value.small{font-size:14px; font-weight:500; margin-top:10px}
+.remind{border:1px solid rgba(239,170,23,.35);background:rgba(239,170,23,.08);color:#f0c36a;border-radius:var(--radius);padding:10px 14px;font-size:13px}
+.remind.danger{border-color:rgba(232,70,58,.4);background:rgba(232,70,58,.1);color:#f08a80}
+
+.panel{flex:1; display:grid; grid-template-columns:340px 1fr; gap:12px; min-height:0}
+.col{background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); display:flex; flex-direction:column; min-height:0}
+.col-head{padding:12px 14px; border-bottom:1px solid var(--line); display:flex; flex-direction:column; gap:10px}
+.col-head .title{font-weight:600; font-size:13px}
+.col-head .sub{color:var(--muted); font-size:12px}
+
+input[type=search]{
+  width:100%; background:var(--raised); border:1px solid var(--line); color:var(--text);
+  padding:7px 10px; border-radius:var(--radius); font:inherit; font-size:13px; outline:none;
+}
+input[type=search]:focus{border-color:rgba(255,255,255,.2)}
+.chips{display:flex; gap:6px; flex-wrap:wrap}
+.chip{
+  border:1px solid var(--line); background:transparent; color:var(--muted);
+  padding:3px 10px; border-radius:999px; font-size:12px;
+}
+.chip.on{color:var(--text); border-color:rgba(255,255,255,.22); background:var(--raised)}
+
+.apps{list-style:none; margin:0; padding:6px; overflow:auto; flex:1}
+.app{
+  display:flex; align-items:center; gap:10px; padding:8px 10px; border-radius:8px; cursor:pointer;
+}
+.app:hover{background:var(--raised)}
+.app.sel{background:var(--raised); box-shadow:inset 2px 0 0 var(--proxy)}
+.light{width:8px; height:8px; border-radius:50%; flex:none; background:var(--off)}
+.light.proxy{background:var(--proxy); box-shadow:0 0 0 3px rgba(52,211,153,.15)}
+.light.direct{background:var(--direct)}
+.app-name{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.app-meta{color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums}
+.app.off .app-name{color:var(--faint)}
+
+.detail{flex:1; overflow:auto; padding:6px 14px 14px}
+table{width:100%; border-collapse:collapse; font-size:13px}
+th{
+  text-align:left; font-weight:500; color:var(--muted); font-size:12px;
+  padding:8px 8px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--panel);
+}
+td{padding:8px; border-bottom:1px solid rgba(255,255,255,.04); vertical-align:top}
+td.num{text-align:right; font-variant-numeric:tabular-nums; color:var(--muted)}
+.tag{display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px}
+.tag.proxy{color:var(--proxy); background:rgba(52,211,153,.12)}
+.tag.direct{color:var(--muted); background:rgba(255,255,255,.06)}
+.host{font-weight:500}
+.mono{font-family:ui-monospace,Consolas,monospace; font-size:12px; color:var(--muted)}
+.empty{padding:28px 8px; color:var(--muted); text-align:center}
+.toast{
+  position:fixed; left:50%; bottom:24px; transform:translateX(-50%);
+  background:var(--raised); border:1px solid var(--line); border-radius:var(--radius);
+  padding:9px 16px; font-size:13px; opacity:0; transition:opacity .2s; pointer-events:none;
+}
+.toast.show{opacity:1}
+</style>
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo"></span><span class="name">Clearway</span></div>
+  <div class="state"><span id="core-dot" class="dot"></span><span id="core-text">检测中…</span></div>
+  <div class="actions">
+    <button id="btn-start" class="btn primary">启动代理</button>
+    <button id="btn-stop" class="btn">停止代理</button>
+    <button id="btn-quit" class="btn danger">强制关闭</button>
+  </div>
+</header>
+
+<dialog id="quit-dialog" class="dlg">
+  <p class="dlg-text">强制关闭 Clearway？</p>
+  <p class="dlg-sub">窗口、本地服务和代理内核会一起关闭。</p>
+  <div class="dlg-actions">
+    <button class="btn" id="btn-quit-cancel">取消</button>
+    <button class="btn danger" id="btn-quit-ok">强制关闭</button>
+  </div>
+</dialog>
+
+<main>
+  <div id="remind" class="remind" hidden></div>
+  <section class="kpis">
+    <div class="kpi"><span class="kpi-label">走代理连接</span><span id="kpi-proxied" class="kpi-value">0</span></div>
+    <div class="kpi"><span class="kpi-label">直连连接</span><span id="kpi-direct" class="kpi-value">0</span></div>
+    <div class="kpi"><span class="kpi-label">联网应用</span><span id="kpi-apps" class="kpi-value">0</span></div>
+    <div class="kpi"><span class="kpi-label" id="kpi-traffic-label">本月流量</span><span id="kpi-traffic" class="kpi-value small">—</span></div>
+  </section>
+
+  <section class="panel">
+    <div class="col">
+      <div class="col-head">
+        <input id="search" type="search" placeholder="搜索应用…">
+        <div class="chips" id="chips">
+          <button class="chip on" data-filter="proxy">走代理</button>
+          <button class="chip" data-filter="all">全部</button>
+        </div>
+      </div>
+      <ul id="apps" class="apps"></ul>
+    </div>
+
+    <div class="col">
+      <div class="col-head">
+        <span class="title" id="detail-title">选择一个应用</span>
+        <span class="sub" id="detail-sub">左侧点选后，这里显示它的每一条连接</span>
+      </div>
+      <div class="detail" id="detail"></div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const S = { data:null, selected:null, filter:'proxy', query:'' };
+const $ = id => document.getElementById(id);
+
+function fmtBytes(n){
+  if(!n) return '—';
+  const u = ['B','KB','MB','GB'];
+  let i = 0;
+  while(n >= 1024 && i < u.length-1){ n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + ' ' + u[i];
+}
+
+function toast(msg){
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function kindOf(p){
+  if(p.proxied > 0) return 'proxy';
+  if(p.running) return 'direct';
+  return 'off';
+}
+
+function renderHeader(){
+  const d = S.data;
+  $('core-dot').className = 'dot ' + (d.core.running ? 'on' : 'off');
+  const apiText = d.api_ok ? 'Clash API 可用' : 'Clash API 不可用';
+  $('core-text').textContent =
+    (d.core.running ? `代理运行中 · pid ${d.core.pid}` : '代理未运行') + ' · ' + apiText;
+  $('kpi-proxied').textContent = d.totals.proxied;
+  $('kpi-direct').textContent = d.totals.direct;
+  $('kpi-apps').textContent = d.procs.filter(p => p.pids > 0).length;
+  const t = d.traffic;
+  $('kpi-traffic-label').textContent =
+    t && t.reset_day ? `本月流量 · 每月${t.reset_day}日重置` : '本月流量';
+  $('kpi-traffic').textContent = t && t.limit_b
+    ? `${fmtBytes(t.used_b)} / ${fmtBytes(t.limit_b)}`
+    : (t && t.error ? '查询失败' : '—');
+}
+
+function renderApps(){
+  const ul = $('apps');
+  const q = S.query.trim().toLowerCase();
+  const rows = S.data.procs.filter(p => {
+    if(q && !p.name.toLowerCase().includes(q)) return false;
+    if(S.filter === 'proxy') return kindOf(p) === 'proxy';
+    return true;
+  });
+
+  ul.innerHTML = '';
+  for(const p of rows){
+    const kind = kindOf(p);
+    const li = document.createElement('li');
+    li.className = 'app' + (kind === 'off' ? ' off' : '') + (S.selected === p.name ? ' sel' : '');
+    li.onclick = () => { S.selected = p.name; render(); };
+    const meta = kind === 'off'
+      ? '未运行'
+      : `${p.proxied} 代理 / ${p.direct} 直连`;
+    li.innerHTML = `<span class="light ${kind}"></span>`
+      + `<span class="app-name"></span>`
+      + `<span class="app-meta"></span>`;
+    li.querySelector('.app-name').textContent = p.name;
+    li.querySelector('.app-meta').textContent = meta;
+    ul.appendChild(li);
+  }
+  if(!rows.length){
+    ul.innerHTML = '<li class="empty">没有匹配的应用</li>';
+  }
+}
+
+function renderDetail(){
+  const box = $('detail');
+  const name = S.selected;
+  if(!name){
+    $('detail-title').textContent = '选择一个应用';
+    $('detail-sub').textContent = '左侧点选后，这里显示它的每一条连接';
+    box.innerHTML = '<div class="empty">还没有选中任何应用</div>';
+    return;
+  }
+  const proc = S.data.procs.find(p => p.name === name);
+  const conns = S.data.conns.filter(c => c.proc === name);
+  $('detail-title').textContent = name;
+  if(!proc || !proc.running){
+    $('detail-sub').textContent = '该应用当前没有运行';
+    box.innerHTML = '<div class="empty">没有运行，自然也没有连接</div>';
+    return;
+  }
+  $('detail-sub').textContent = `${conns.length} 条连接 · 走代理 ${proc.proxied} · 直连 ${proc.direct}`;
+  if(!conns.length){
+    box.innerHTML = '<div class="empty">当前没有活跃连接</div>';
+    return;
+  }
+  const rows = conns.map(c => `
+    <tr>
+      <td><span class="host"></span><div class="mono"></div></td>
+      <td><span class="tag ${c.via}">${c.via === 'proxy' ? '走代理' : '直连'}</span></td>
+      <td class="mono"></td>
+      <td class="mono"></td>
+      <td class="num">${fmtBytes(c.up)}</td>
+      <td class="num">${fmtBytes(c.down)}</td>
+    </tr>`).join('');
+  box.innerHTML = `<table>
+    <thead><tr><th>目标</th><th>方式</th><th>链路</th><th>规则</th><th>上行</th><th>下行</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+
+  const trs = box.querySelectorAll('tbody tr');
+  conns.forEach((c, i) => {
+    const tds = trs[i].querySelectorAll('td');
+    tds[0].querySelector('.host').textContent = c.host || c.remote;
+    tds[0].querySelector('.mono').textContent = c.host ? c.remote : '';
+    tds[2].textContent = c.chain || '—';
+    tds[3].textContent = c.rule || '—';
+  });
+}
+
+function renderRemind(){
+  const r = S.data.remind;
+  const el = $('remind');
+  if(!r || !r.enabled || !r.expiry){ el.hidden = true; return; }
+  if(r.days_left < 0){
+    el.hidden = false; el.className = 'remind danger';
+    el.textContent = `服务已于 ${r.expiry} 到期，请尽快续费`;
+    return;
+  }
+  if(r.warn){
+    el.hidden = false; el.className = 'remind';
+    el.textContent = r.days_left === 0
+      ? `服务今天到期（${r.expiry}）`
+      : `服务将于 ${r.days_left} 天后到期（${r.expiry}）`;
+    return;
+  }
+  el.hidden = true;
+}
+
+function render(){
+  if(!S.data) return;
+  renderHeader();
+  renderRemind();
+  renderApps();
+  renderDetail();
+}
+
+async function tick(){
+  try{
+    const res = await fetch('/api/state', {cache:'no-store'});
+    S.data = await res.json();
+    render();
+  }catch(err){
+    $('core-text').textContent = '服务已停止';
+    $('core-dot').className = 'dot off';
+  }
+}
+
+async function post(path){
+  try{
+    const res = await fetch(path, {method:'POST'});
+    const data = await res.json();
+    toast(data.message || (data.ok ? '完成' : '失败'));
+  }catch(err){
+    toast('服务已停止');
+  }
+  tick();
+}
+
+$('btn-start').onclick = () => post('/api/core/start');
+$('btn-stop').onclick = () => post('/api/core/stop');
+$('btn-quit').onclick = () => $('quit-dialog').showModal();
+$('btn-quit-cancel').onclick = () => $('quit-dialog').close();
+$('btn-quit-ok').onclick = () => { $('quit-dialog').close(); post('/api/app/quit'); };
+$('search').oninput = e => { S.query = e.target.value; renderApps(); };
+$('chips').onclick = e => {
+  const btn = e.target.closest('.chip');
+  if(!btn) return;
+  S.filter = btn.dataset.filter;
+  document.querySelectorAll('.chip').forEach(c => c.classList.toggle('on', c === btn));
+  renderApps();
+};
+
+tick();
+setInterval(tick, 1000);
+</script>
+</body>
+</html>

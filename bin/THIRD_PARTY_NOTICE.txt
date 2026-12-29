@@ -1,0 +1,28 @@
+第三方组件声明（THIRD-PARTY NOTICE）
+
+本目录收录了一个未经修改的第三方二进制文件：sing-box.exe
+
+组件名称：sing-box
+版本：1.12.22
+构建信息：go1.25.7 windows/amd64，CGO disabled
+修订号（Revision）：f63091d14d8984d53dc9a5563cb72af978b9779e
+编译标签：with_gvisor, with_quic, with_dhcp, with_wireguard, with_utls,
+          with_acme, with_clash_api, with_tailscale
+
+版权：Copyright (C) 2022 by nekohasekai <contact-sagernet@sekai.icu>
+许可证：GNU General Public License v3.0 or later (GPL-3.0-or-later)
+许可全文：https://www.gnu.org/licenses/gpl-3.0.html
+上游仓库：https://github.com/sagernet/sing-box
+官方网站：https://sing-box.sagernet.org/
+
+来源说明：
+  该文件取自本机 D:\Windows-v2-660\bin\sing_box\sing-box.exe
+  （随 v2rayN 分发的构建），原样收录，未做任何修改。
+
+义务提示：
+  本仓库按 GPL-3.0 的要求随附本声明并指明源码获取地址。
+  若要公开发布或再分发本仓库，请一并保留本声明，并确保对方能够
+  获得对应修订号的 sing-box 源码（见上游仓库）。
+
+本仓库自身的代码（clearway/ 目录、启动脚本、页面文件）不属于
+sing-box 的衍生作品，与该二进制的许可是相互独立的。

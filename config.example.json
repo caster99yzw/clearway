@@ -1,0 +1,36 @@
+{
+  "core": {
+    "path": "bin/sing-box.exe"
+  },
+  "clash_api": {
+    "address": "127.0.0.1:9090",
+    "secret": ""
+  },
+  "inbounds": {
+    "mixed_port": 10808,
+    "tun": true,
+    "tun_address": "172.19.0.1/30",
+    "strict_route": true
+  },
+  "route": {
+    "mode": "split",
+    "process_rules": [
+      { "process": ["svchost.exe"], "outbound": "direct" }
+    ]
+  },
+  "jms": {
+    "service_id": "",
+    "counter_url": ""
+  },
+  "web": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "open_browser": true,
+    "width": 1180,
+    "height": 780
+  },
+  "panel": {
+    "refresh_ms": 1000,
+    "watchlist": ["steam.exe", "agy.exe", "chrome.exe", "msedge.exe"]
+  }
+}

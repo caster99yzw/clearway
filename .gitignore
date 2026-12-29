@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 运行时产物
+runtime/
+
+# 本机配置与节点（含服务器地址、UUID、密钥），绝不入库
+config.json
+nodes.json
+
+*.log
+
+# 本机快捷方式（指向本机绝对路径）
+*.lnk

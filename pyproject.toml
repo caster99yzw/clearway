@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clearway"
+version = "0.1.0"
+description = "看得见谁在走代理的本地代理外壳（sing-box 内核 + Python 面板）"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+clw = "clearway.cli:main"
+
+[tool.setuptools]
+packages = ["clearway"]

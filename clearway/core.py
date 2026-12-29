@@ -1,0 +1,254 @@
+"""sing-box 内核：生成配置、启停、校验。
+
+只做「外壳」：协议层全部交给 sing-box，本模块负责把你的节点参数
+翻译成 sing-box 1.12 的配置，并管理进程生命周期。
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from . import winapi
+from .config import RUNTIME_DIR, load_config, load_nodes, resolve_path
+
+RULE_SETS = {
+    "geosite-cn": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+    "geoip-cn": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+}
+
+
+class CoreError(RuntimeError):
+    pass
+
+
+class Core:
+    def __init__(
+        self,
+        cfg: dict[str, Any] | None = None,
+        nodes: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.cfg = cfg or load_config()
+        self._nodes = nodes
+        self._force_global = False
+        self.core_path = resolve_path(self.cfg["core"]["path"])
+        self.config_path = RUNTIME_DIR / "singbox.json"
+        self.log_path = RUNTIME_DIR / "singbox.log"
+        self.pid_path = RUNTIME_DIR / "core.pid"
+
+    @property
+    def nodes(self) -> list[dict[str, Any]]:
+        if self._nodes is None:
+            self._nodes = load_nodes()
+        return self._nodes
+
+    @staticmethod
+    def _node_outbound(node: dict[str, Any], tag: str) -> dict[str, Any]:
+        ntype = node.get("type", "vless")
+        out: dict[str, Any] = {
+            "type": ntype,
+            "tag": tag,
+            "server": node["server"],
+            "server_port": int(node["server_port"]),
+        }
+        if ntype == "shadowsocks":
+            out["method"] = node.get("method", "aes-256-gcm")
+            out["password"] = node.get("password", "")
+            return out
+
+        tls = node.get("tls") or {}
+        out["uuid"] = node.get("uuid", "")
+        if node.get("flow"):
+            out["flow"] = node["flow"]
+        out["tls"] = {
+            "enabled": True,
+            "server_name": tls.get("server_name", ""),
+            "utls": {"enabled": True, "fingerprint": tls.get("fingerprint", "chrome")},
+        }
+        reality = tls.get("reality")
+        if reality:
+            out["tls"]["reality"] = {
+                "enabled": True,
+                "public_key": reality.get("public_key", ""),
+                "short_id": reality.get("short_id", ""),
+            }
+        return out
+
+    def build_config(self) -> dict[str, Any]:
+        if not self.nodes:
+            raise CoreError("nodes.json 里没有可用节点")
+
+        node_tags: list[str] = []
+        outbounds: list[dict[str, Any]] = []
+        for index, node in enumerate(self.nodes, start=1):
+            tag = f"node-{index}"
+            outbounds.append(self._node_outbound(node, tag))
+            node_tags.append(tag)
+        outbounds.insert(
+            0,
+            {
+                "type": "urltest",
+                "tag": "proxy",
+                "outbounds": node_tags,
+                "url": "https://www.gstatic.com/generate_204",
+                "interval": "5m",
+                "tolerance": 50,
+            },
+        )
+        outbounds.append({"type": "direct", "tag": "direct"})
+
+        inb = self.cfg["inbounds"]
+        inbounds: list[dict[str, Any]] = [
+            {
+                "type": "mixed",
+                "tag": "mixed-in",
+                "listen": "127.0.0.1",
+                "listen_port": int(inb["mixed_port"]),
+            }
+        ]
+        if inb.get("tun", True):
+            inbounds.append(
+                {
+                    "type": "tun",
+                    "tag": "tun-in",
+                    "address": [inb.get("tun_address", "172.19.0.1/30")],
+                    "auto_route": True,
+                    "strict_route": bool(inb.get("strict_route", True)),
+                    "stack": "system",
+                }
+            )
+
+        dns: dict[str, Any] = {
+            "servers": [
+                {"tag": "dns-remote", "type": "tls", "server": "1.1.1.1", "detour": "proxy"},
+                {"tag": "dns-local", "type": "udp", "server": "223.5.5.5"},
+            ],
+            "final": "dns-remote",
+        }
+        # 按进程分流：排在规则集之前，优先于 geosite/geoip 判断；split 和 global 模式下都生效
+        process_rules = [
+            {
+                "process_name": list(rule["process"]),
+                "action": "route",
+                "outbound": rule.get("outbound", "direct"),
+            }
+            for rule in self.cfg["route"].get("process_rules", [])
+            if rule.get("process")
+        ]
+        route: dict[str, Any] = {
+            "rules": [
+                {"action": "sniff"},
+                {"protocol": "dns", "action": "hijack-dns"},
+                {"ip_is_private": True, "action": "route", "outbound": "direct"},
+                *process_rules,
+            ],
+            "final": "proxy",
+            "auto_detect_interface": True,
+            "default_domain_resolver": "dns-local",
+        }
+        mode = "global" if self._force_global else self.cfg["route"].get("mode", "split")
+        if mode == "split":
+            route["rules"].append(
+                {"rule_set": ["geosite-cn", "geoip-cn"], "action": "route", "outbound": "direct"}
+            )
+            route["rule_set"] = [
+                {
+                    "tag": tag,
+                    "type": "remote",
+                    "format": "binary",
+                    "url": url,
+                    "download_detour": "proxy",
+                }
+                for tag, url in RULE_SETS.items()
+            ]
+            dns["rules"] = [{"rule_set": "geosite-cn", "server": "dns-local"}]
+
+        api = self.cfg["clash_api"]
+        return {
+            "log": {"level": "info", "timestamp": True},
+            "dns": dns,
+            "inbounds": inbounds,
+            "outbounds": outbounds,
+            "route": route,
+            "experimental": {
+                "clash_api": {
+                    "external_controller": api["address"],
+                    "secret": api.get("secret", ""),
+                },
+                "cache_file": {"enabled": True, "path": str(RUNTIME_DIR / "cache.db")},
+            },
+        }
+
+    def write_config(self) -> Path:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        self.config_path.write_text(
+            json.dumps(self.build_config(), indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        return self.config_path
+
+    def check(self) -> tuple[bool, str]:
+        """用 sing-box check 校验生成的配置，返回 (是否通过, 输出)。"""
+        path = self.write_config()
+        proc = subprocess.run(
+            [str(self.core_path), "check", "-c", str(path)],
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+
+    def running_pid(self) -> int | None:
+        if not self.pid_path.exists():
+            return None
+        try:
+            pid = int(self.pid_path.read_text(encoding="utf-8").strip())
+        except ValueError:
+            return None
+        return pid if pid in winapi.processes() else None
+
+    def _launch(self) -> subprocess.Popen[bytes]:
+        path = self.write_config()
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        with open(self.log_path, "a", encoding="utf-8") as log:
+            # sing-box 是控制台程序，从 pythonw 启动会自己弹黑窗口；CREATE_NO_WINDOW 让它静默运行
+            return subprocess.Popen(
+                [str(self.core_path), "run", "-c", str(path)],
+                stdout=log,
+                stderr=log,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+
+    def start(self) -> int:
+        if not self.core_path.exists():
+            raise CoreError(f"找不到 sing-box：{self.core_path}")
+        if self.running_pid():
+            raise CoreError("内核已在运行")
+        if self.cfg["inbounds"].get("tun", True) and not winapi.is_admin():
+            raise CoreError("TUN 模式需要管理员权限：请以管理员身份运行终端，或在 config.json 里把 tun 设为 false")
+
+        proc = self._launch()
+        time.sleep(1.5)
+        if proc.poll() is not None and self.cfg["route"].get("mode", "split") == "split":
+            # 分流规则集（GitHub 上的 geosite/geoip）拉不下来时退回全局代理，先保证能连上
+            self._force_global = True
+            with open(self.log_path, "a", encoding="utf-8") as log:
+                log.write("clearway: 分流规则集不可用，已退回全局代理模式重启\n")
+            proc = self._launch()
+            time.sleep(1.5)
+
+        if proc.poll() is not None:
+            raise CoreError(f"内核启动失败，日志见 {self.log_path}")
+        self.pid_path.write_text(str(proc.pid), encoding="utf-8")
+        return proc.pid
+
+    def stop(self) -> bool:
+        pid = self.running_pid()
+        if not pid:
+            self.pid_path.unlink(missing_ok=True)
+            return False
+        subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"], capture_output=True)
+        self.pid_path.unlink(missing_ok=True)
+        return True

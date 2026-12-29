@@ -1,0 +1,198 @@
+"""把连接归属到进程，并判断它走的是代理还是直连。
+
+判断依据（按优先级）：
+1. 远端是本机代理端口（127.0.0.1:mixed_port）→ 显式走代理
+2. Clash API /connections 里能按目标 IP:端口 或源端口匹配到这条连接 → 用内核的链路判断
+3. 匹配不到 → 视为直连（保守，避免误亮绿灯）
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.request
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import winapi
+from .config import load_config
+
+MAX_CONNS = 400
+
+
+@dataclass
+class ProcStatus:
+    name: str
+    pids: set[int] = field(default_factory=set)
+    proxied: int = 0
+    direct: int = 0
+    running: bool = True
+
+    @property
+    def via_proxy(self) -> bool:
+        return self.proxied > 0
+
+
+@dataclass
+class ConnStatus:
+    proc: str
+    pid: int
+    local: str
+    remote: str
+    host: str
+    via_proxy: bool
+    up: int
+    down: int
+    chain: str
+    rule: str
+
+
+@dataclass
+class Snapshot:
+    core_running: bool
+    api_ok: bool
+    procs: list[ProcStatus]
+    conns: list[ConnStatus]
+    total_proxied: int
+    total_direct: int
+
+
+def _to_int(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _is_proxied(conn: dict[str, Any]) -> bool:
+    """内核上报的链路里只要不是纯 direct，就算走了代理。"""
+    chains = [tag for tag in (conn.get("chains") or []) if tag]
+    if not chains:
+        return False
+    return any(tag != "direct" for tag in chains)
+
+
+class Attribution:
+    def __init__(self, cfg: dict[str, Any] | None = None) -> None:
+        self.cfg = cfg or load_config()
+        api = self.cfg["clash_api"]
+        self.api_url = f"http://{api['address']}/connections"
+        self.api_secret = api.get("secret", "")
+        self.mixed_port = int(self.cfg["inbounds"]["mixed_port"])
+        self.watchlist = [w.lower() for w in self.cfg["panel"].get("watchlist", [])]
+
+    def _fetch_api(self) -> list[dict[str, Any]] | None:
+        req = urllib.request.Request(self.api_url)
+        if self.api_secret:
+            req.add_header("Authorization", f"Bearer {self.api_secret}")
+        try:
+            with urllib.request.urlopen(req, timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None
+        conns = data.get("connections")
+        return conns if isinstance(conns, list) else None
+
+    def _api_index(
+        self, api_conns: list[dict[str, Any]] | None
+    ) -> tuple[dict[tuple[str, int], dict[str, Any]], dict[int, dict[str, Any]]]:
+        by_dst: dict[tuple[str, int], dict[str, Any]] = {}
+        by_src: dict[int, dict[str, Any]] = {}
+        for item in api_conns or []:
+            meta = item.get("metadata") or {}
+            info = {
+                "proxied": _is_proxied(item),
+                "host": meta.get("host") or "",
+                "up": _to_int(item.get("upload")),
+                "down": _to_int(item.get("download")),
+                "chain": " › ".join(tag for tag in (item.get("chains") or []) if tag),
+                "rule": item.get("rule") or "",
+            }
+            dst_ip = meta.get("destinationIP") or ""
+            dst_port = _to_int(meta.get("destinationPort"))
+            if dst_ip and dst_port:
+                by_dst[(dst_ip, dst_port)] = info
+            src_port = _to_int(meta.get("sourcePort"))
+            if src_port:
+                by_src[src_port] = info
+        return by_dst, by_src
+
+    def _lookup(
+        self,
+        conn: winapi.TcpConn,
+        by_dst: dict[tuple[str, int], dict[str, Any]],
+        by_src: dict[int, dict[str, Any]],
+    ) -> dict[str, Any]:
+        if conn.remote_ip in ("127.0.0.1", "::1") and conn.remote_port == self.mixed_port:
+            return {
+                "proxied": True,
+                "host": "",
+                "up": 0,
+                "down": 0,
+                "chain": "mixed-in",
+                "rule": "显式代理",
+            }
+        key = (conn.remote_ip, conn.remote_port)
+        if key in by_dst:
+            return by_dst[key]
+        if conn.local_port in by_src:
+            return by_src[conn.local_port]
+        return {"proxied": False, "host": "", "up": 0, "down": 0, "chain": "", "rule": ""}
+
+    def snapshot(self, core_running: bool = False) -> Snapshot:
+        conns = winapi.tcp_connections()
+        names = winapi.processes()
+        api_conns = self._fetch_api()
+        by_dst, by_src = self._api_index(api_conns)
+
+        agg: dict[str, ProcStatus] = {}
+        details: list[ConnStatus] = []
+        total_proxied = total_direct = 0
+
+        for conn in conns:
+            name = names.get(conn.pid)
+            if not name:
+                continue
+            info = self._lookup(conn, by_dst, by_src)
+            via = bool(info["proxied"])
+
+            status = agg.setdefault(name.lower(), ProcStatus(name=name))
+            status.pids.add(conn.pid)
+            if via:
+                status.proxied += 1
+                total_proxied += 1
+            else:
+                status.direct += 1
+                total_direct += 1
+
+            if len(details) < MAX_CONNS:
+                details.append(
+                    ConnStatus(
+                        proc=name,
+                        pid=conn.pid,
+                        local=f"{conn.local_ip}:{conn.local_port}",
+                        remote=f"{conn.remote_ip}:{conn.remote_port}",
+                        host=info["host"],
+                        via_proxy=via,
+                        up=info["up"],
+                        down=info["down"],
+                        chain=info["chain"],
+                        rule=info["rule"],
+                    )
+                )
+
+        for watched in self.watchlist:
+            if watched not in agg:
+                agg[watched] = ProcStatus(name=watched, running=False)
+
+        def sort_key(status: ProcStatus) -> tuple[int, int, int, str]:
+            in_watch = 0 if status.name.lower() in self.watchlist else 1
+            return (in_watch, -status.proxied, -status.direct, status.name.lower())
+
+        return Snapshot(
+            core_running=core_running,
+            api_ok=api_conns is not None,
+            procs=sorted(agg.values(), key=sort_key),
+            conns=details,
+            total_proxied=total_proxied,
+            total_direct=total_direct,
+        )
