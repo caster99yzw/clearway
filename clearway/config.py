@@ -41,6 +41,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "check_interval_hours": 6,
         "warn_days": [7, 3, 1],
         "expiry": "",
+        "url": "",
     },
     "web": {
         "host": "127.0.0.1",
@@ -89,12 +90,12 @@ def ensure_config() -> Path:
     return CONFIG_PATH
 
 
-def save_route_node(name: str) -> None:
-    """把手动指定的节点写回 config.json（空字符串表示自动选择），重启后仍然生效。"""
+def save_route(key: str, value: Any) -> None:
+    """把 route 下的一个设置写回 config.json，重启后仍然生效。"""
     data: dict[str, Any] = {}
     if CONFIG_PATH.exists():
         data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    data.setdefault("route", {})["node"] = name
+    data.setdefault("route", {})[key] = value
     CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 
 

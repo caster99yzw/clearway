@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
 from .attribution import Attribution
-from .config import load_config, save_route_node
+from .config import RUNTIME_DIR, load_config, save_route
 from .core import TEST_TIMEOUT_MS, TEST_URL, Core, CoreError
 from .remind import Reminder
+from .subscription import fetch_nodes, save_nodes
 from .traffic import Traffic
+
+AUTO_SELECT_SECONDS = 600  # 自动模式下多久复测一次
+AUTO_SAMPLES = 3  # 每个节点连续测几次
+AUTO_SWITCH_GAIN = 0.25  # 新节点要比当前节点快这么多（且至少 50 ms）才切换，避免来回跳
+PROBE_API_ADDRESS = "127.0.0.1:9091"  # 测速内核的接口地址，与正式内核分开
+DELAY_CACHE = RUNTIME_DIR / "node-delays.json"  # 上次测到的各节点延迟
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
@@ -23,6 +32,22 @@ CONTENT_TYPES = {
     ".js": "application/javascript; charset=utf-8",
     ".svg": "image/svg+xml",
 }
+
+
+def _load_delays() -> dict[str, int]:
+    try:
+        data = json.loads(DELAY_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, int)}
+
+
+def _save_delays(delays: dict[str, int]) -> None:
+    """记住这次测到的延迟，代理没启动时也能直接显示上次的数字。"""
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    DELAY_CACHE.write_text(json.dumps(delays, ensure_ascii=False), encoding="utf-8")
 
 
 class App:
@@ -35,6 +60,20 @@ class App:
         self.reminder = Reminder(self.cfg)
         self.traffic = Traffic(self.cfg)
         self.on_quit: Callable[[], None] | None = None
+        self._auto_lock = threading.Lock()
+        self.probe = Core(self._probe_cfg(), probe=True)
+        self._delays: dict[str, int] = _load_delays()
+        self._refreshing = False
+        self._refresh_lock = threading.Lock()
+
+    def _probe_cfg(self) -> dict[str, Any]:
+        """测速内核的配置：不开 TUN、没有入口、不分流，只留一个单独端口上的测速接口。"""
+        cfg = copy.deepcopy(self.cfg)
+        cfg["inbounds"]["tun"] = False
+        cfg["route"]["node"] = ""
+        cfg["route"]["mode"] = "global"
+        cfg["clash_api"]["address"] = PROBE_API_ADDRESS
+        return cfg
 
     def quit_app(self) -> tuple[bool, str]:
         if self.on_quit is None:
@@ -43,58 +82,159 @@ class App:
         return True, "Clearway 正在关闭"
 
     def refresh_proxy(self) -> tuple[bool, str]:
-        """让内核立刻重新测速，并自动切换到延迟最低的节点。"""
+        """重新测速：自动模式按稳定性重新选节点，手动模式只重测当前节点。"""
         if not self.core.running_pid():
             return False, "代理未运行，请先启动代理"
         tag = self.core.proxy_tag()
-        if tag != "proxy":
-            result = self.core.api_get(
-                f"/proxies/{tag}/delay?timeout={TEST_TIMEOUT_MS}&url={TEST_URL}", timeout=60
-            )
-            node = self.core.current_node()
-            delay = f"（{node['delay']} ms）" if node.get("delay") else ""
-            if result is None or not node.get("name"):
-                return False, "测速失败，内核接口没有响应"
-            return True, f"当前为手动指定的节点：{node['name']}{delay}。选择“自动选择”可恢复自动测速"
+        if tag == "proxy":
+            return self.auto_select()
         result = self.core.api_get(
-            f"/group/proxy/delay?timeout={TEST_TIMEOUT_MS}&url={TEST_URL}", timeout=60
+            f"/proxies/{tag}/delay?timeout={TEST_TIMEOUT_MS}&url={TEST_URL}", timeout=60
         )
-        if result is None:
-            return False, "测速失败，内核接口没有响应"
         node = self.core.current_node()
-        if not node.get("name"):
-            return False, "测速已完成，但读取当前节点失败"
         delay = f"（{node['delay']} ms）" if node.get("delay") else ""
-        return True, f"已重新测速，切换到最快的节点：{node['name']}{delay}"
+        if result is None or not node.get("name"):
+            return False, "测速失败，内核接口没有响应"
+        return True, f"当前为手动指定的节点：{node['name']}{delay}。选择“自动选择”可恢复自动选择"
+
+    def _measure(self, rounds: int) -> dict[str, list[int]]:
+        """每个节点连续测 rounds 次，返回 {标签: [各次延迟]}；测不通的节点不再重复测。"""
+        tags = [f"node-{index}" for index in range(1, len(self.core.nodes) + 1)]
+        samples: dict[str, list[int]] = {tag: [] for tag in tags}
+        for _ in range(rounds):
+            with ThreadPoolExecutor(len(tags)) as pool:
+                delays = list(pool.map(self._test_node, tags, [self.core] * len(tags)))
+            tags = [tag for tag, delay in zip(tags, delays) if delay is not None]
+            for tag, delay in zip(tags, delays):
+                samples[tag].append(delay)
+            if not tags:
+                break
+        return samples
+
+    def auto_select(self) -> tuple[bool, str]:
+        """自动模式选节点：按几次测速的平均值选（偶发卡顿也会算进去），而不是只看一次。"""
+        if not self._auto_lock.acquire(blocking=False):
+            return False, "正在测速，请稍候"
+        try:
+            samples = self._measure(AUTO_SAMPLES)
+            self._delays.update(
+                {
+                    self.core.describe(tag): int(sum(s) / len(s))
+                    for tag, s in samples.items()
+                    if s
+                }
+            )
+            _save_delays(self._delays)
+            scored = {tag: sum(s) / len(s) for tag, s in samples.items() if s}
+            if not scored:
+                return False, "所有节点都测不通"
+            best = min(scored, key=lambda tag: (len(samples[tag]) < AUTO_SAMPLES, scored[tag]))
+            current = str((self.core.api_get("/proxies/proxy") or {}).get("now") or "")
+            stable = current in scored and len(samples[current]) == AUTO_SAMPLES
+            gain = max(50, scored[current] * AUTO_SWITCH_GAIN)
+            if stable and scored[current] - scored[best] <= gain:
+                best = current
+            if not self.core.api_select(best):
+                return False, "测速完成，但内核没有接受节点切换"
+            self.cfg["route"]["auto_node"] = self.core.describe(best)
+            save_route("auto_node", self.cfg["route"]["auto_node"])
+            failed = len(samples) - len(scored)
+            extra = f"；{failed} 个节点测不通" if failed else ""
+            return True, (
+                f"按稳定性选择节点 {self.core.describe(best)}（平均 {scored[best]:.0f} ms）{extra}"
+            )
+        finally:
+            self._auto_lock.release()
+
+    def auto_select_tick(self) -> None:
+        """定时复测并按稳定性换节点，仅在自动模式、内核运行时生效。"""
+        if self.core.proxy_tag() == "proxy" and self.core.running_pid():
+            self.auto_select()
+
+    def sync_nodes(self) -> str:
+        """从 Just My Socks 订阅接口拉取节点列表并写入 nodes.json；拉取失败时保留原有节点。"""
+        try:
+            nodes = fetch_nodes(self.cfg)
+        except Exception as exc:
+            return f"节点订阅更新失败：{exc}"
+        if not save_nodes(nodes):
+            return "节点无变化"
+        self.core.reload_nodes()
+        self.probe.reload_nodes()
+        return "节点列表已更新，下次启动代理时生效"
+
+    def open_renew(self) -> tuple[bool, str]:
+        """用系统默认浏览器打开续费页面（网址在 config.json 的 remind.url）。"""
+        url = str(self.reminder.settings.get("url") or "").strip()
+        if not url:
+            return False, "未配置续费网址，请在 config.json 的 remind.url 里填写"
+        if not webbrowser.open(url):
+            return False, f"打开失败，请手动访问：{url}"
+        return True, "已打开续费页面"
 
     def node_list(self) -> dict[str, Any]:
-        """可选节点及其最近一次测得的延迟。"""
+        """立刻返回节点列表：运行中的节点用实时延迟，其余用上次记下的数字，不做测速。"""
+        running = self.core.running_pid() is not None
         nodes = []
         for index, node in enumerate(self.core.nodes, start=1):
             tag = f"node-{index}"
-            info = self.core.api_get(f"/proxies/{tag}") or {}
-            nodes.append(
-                {
-                    "tag": tag,
-                    "name": str(node.get("name") or tag),
-                    "delay": self.core._last_delay(info),
-                }
-            )
-        # 固定节点后内核不再定期测速，没有延迟记录的节点现测一次，否则列表里全是「—」
-        pending = [n for n in nodes if n["delay"] is None]
-        if pending and self.core.running_pid():
-            with ThreadPoolExecutor(len(pending)) as pool:
-                delays = list(pool.map(self._test_node, [n["tag"] for n in pending]))
-            for node, delay in zip(pending, delays):
-                node["delay"] = delay
+            name = str(node.get("name") or tag)
+            delay = None
+            if running:
+                delay = self.core._last_delay(self.core.api_get(f"/proxies/{tag}") or {})
+            if delay is None:
+                delay = self._delays.get(name)
+            nodes.append({"name": name, "delay": delay})
         return {
             "selected": str(self.cfg["route"].get("node") or ""),
-            "running": self.core.running_pid() is not None,
-            "nodes": [{"name": n["name"], "delay": n["delay"]} for n in nodes],
+            "running": running,
+            "refreshing": self._refreshing,
+            "nodes": nodes,
         }
 
-    def _test_node(self, tag: str) -> int | None:
-        result = self.core.api_get(
+    def start_refresh(self) -> dict[str, Any]:
+        """后台测速并逐个更新延迟，立即返回；前端轮询 node_list 拿最新数字。"""
+        with self._refresh_lock:
+            if self._refreshing:
+                return {"ok": True, "refreshing": True}
+            self._refreshing = True
+        threading.Thread(target=self._refresh_worker, daemon=True).start()
+        return {"ok": True, "refreshing": True}
+
+    def _refresh_worker(self) -> None:
+        try:
+            if self.core.running_pid():
+                self._measure_into(self.core)
+            else:
+                if self.probe.running_pid():
+                    self.probe.stop()
+                try:
+                    self.probe.start()
+                except (CoreError, FileNotFoundError):
+                    return
+                try:
+                    self._measure_into(self.probe)
+                finally:
+                    self.probe.stop()
+            _save_delays(self._delays)
+        finally:
+            self._refreshing = False
+
+    def _measure_into(self, core: Core) -> None:
+        """并发测各节点，谁先测完就先把谁的延迟写进 self._delays，供前端逐步显示。"""
+        names = {
+            f"node-{i}": str(n.get("name") or f"node-{i}")
+            for i, n in enumerate(self.core.nodes, start=1)
+        }
+        with ThreadPoolExecutor(len(names)) as pool:
+            futures = {pool.submit(self._test_node, tag, core): tag for tag in names}
+            for future in as_completed(futures):
+                delay = future.result()
+                if delay is not None:
+                    self._delays[names[futures[future]]] = delay
+
+    def _test_node(self, tag: str, core: Core) -> int | None:
+        result = core.api_get(
             f"/proxies/{tag}/delay?timeout={TEST_TIMEOUT_MS}&url={TEST_URL}",
             timeout=TEST_TIMEOUT_MS / 1000 + 3,
         ) or {}
@@ -108,7 +248,7 @@ class App:
         if name == str(self.cfg["route"].get("node") or ""):
             return True, f"当前已是{'节点 ' + name if name else '自动选择'}，无需切换"
         self.cfg["route"]["node"] = name
-        save_route_node(name)
+        save_route("node", name)
         if not self.core.running_pid():
             return True, f"已选择{('节点 ' + name) if name else '自动选择'}，下次启动代理时生效"
         self.core.stop()
@@ -117,7 +257,19 @@ class App:
         except (CoreError, FileNotFoundError) as exc:
             return False, f"已选择节点，但代理重启失败：{exc}"
         target = f"节点 {name}" if name else "自动选择"
+        if not name:
+            ok, note = self.auto_select()
+            if ok:
+                return True, f"已切换到{target}，代理已重启，{note}"
         return True, f"已切换到{target}，代理已重启"
+
+    def _format_chain(self, chain: str) -> str:
+        if not chain:
+            return ""
+        parts = [p.strip() for p in chain.split("›") if p.strip()]
+        if len(parts) > 1 and "proxy" in parts:
+            parts = [p for p in parts if p != "proxy"]
+        return " › ".join(self.core.describe(p) for p in parts)
 
     def state(self) -> dict[str, Any]:
         pid = self.core.running_pid()
@@ -161,7 +313,7 @@ class App:
                     "metered": c.metered,
                     "up_rate": c.up_rate,
                     "down_rate": c.down_rate,
-                    "chain": c.chain,
+                    "chain": self._format_chain(c.chain),
                     "rule": c.rule,
                 }
                 for c in snap.conns
@@ -173,7 +325,14 @@ class App:
             pid = self.core.start()
         except (CoreError, FileNotFoundError) as exc:
             return False, str(exc)
-        return True, f"代理已启动 (pid {pid})"
+        message = f"代理已启动 (pid {pid})"
+        if self.core.proxy_tag() == "proxy":
+            ok, note = self.auto_select()
+            if ok:
+                message += f"，{note}"
+        # 代理已经连上，这时拉节点订阅才通；放到后台做，不拖慢启动
+        threading.Thread(target=self.sync_nodes, daemon=True).start()
+        return True, message
 
     def stop_core(self) -> tuple[bool, str]:
         return True, "代理已停止" if self.core.stop() else "代理本来就没在运行"
@@ -226,6 +385,9 @@ def _make_handler(app: App) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             path = self.path.split("?", 1)[0]
+            if path == "/api/nodes/refresh":
+                self._json(app.start_refresh())
+                return
             if path == "/api/node/select":
                 try:
                     length = int(self.headers.get("Content-Length") or 0)
@@ -249,6 +411,10 @@ def _make_handler(app: App) -> type[BaseHTTPRequestHandler]:
                 return
             if path == "/api/app/quit":
                 ok, message = app.quit_app()
+                self._json({"ok": ok, "message": message})
+                return
+            if path == "/api/remind/open":
+                ok, message = app.open_renew()
                 self._json({"ok": ok, "message": message})
                 return
             if path == "/api/remind/refresh":

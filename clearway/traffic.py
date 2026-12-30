@@ -12,7 +12,8 @@ import threading
 import urllib.request
 from typing import Any
 
-from .config import NODES_PATH, load_config
+from .config import load_config
+from .subscription import service_uuid
 
 DEFAULT_COUNTER_URL = "https://justmysocks6.net/members/getbwcounter.php"
 
@@ -25,23 +26,9 @@ class Traffic:
         self._data: dict[str, Any] = {}
         self._error = ""
 
-    @staticmethod
-    def _service_uuid() -> str:
-        if not NODES_PATH.exists():
-            return ""
-        try:
-            data = json.loads(NODES_PATH.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return ""
-        nodes = data.get("nodes", []) if isinstance(data, dict) else data
-        for node in nodes:
-            if isinstance(node, dict) and node.get("type") == "vless" and node.get("uuid"):
-                return str(node["uuid"])
-        return ""
-
     def refresh(self) -> None:
         service_id = str(self.settings.get("service_id") or "").strip()
-        uuid = self._service_uuid()
+        uuid = service_uuid(self.cfg)
         if not service_id or not uuid:
             with self._lock:
                 self._error = "缺少 jms.service_id 或节点里的 UUID，无法查询流量"

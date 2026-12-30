@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import RUNTIME_DIR, load_config
-from .server import App, Server
+from .server import AUTO_SELECT_SECONDS, App, Server
 from .tray import Tray
 from .window import AppWindow
 
@@ -58,14 +58,22 @@ def _run_app(cfg: dict[str, Any] | None = None) -> int:
         interval = max(1, int(remind_cfg.get("check_interval_hours", 6))) * 3600
 
         def poll_reminder() -> None:
-            app.reminder.refresh()
-            app.traffic.refresh()
-            while not stop_event.wait(interval):
+            # 启动时查一次，之后每隔一段时间重查到期配置、流量和节点订阅
+            while True:
                 app.reminder.refresh()
                 app.traffic.refresh()
+                _log(f"node sync: {app.sync_nodes()}")
+                if stop_event.wait(interval):
+                    return
 
         threading.Thread(target=poll_reminder, daemon=True).start()
         _log(f"reminder polling every {interval // 3600}h")
+
+    def poll_auto_select() -> None:
+        while not stop_event.wait(AUTO_SELECT_SECONDS):
+            app.auto_select_tick()
+
+    threading.Thread(target=poll_auto_select, daemon=True).start()
 
     window = AppWindow(
         url=server.url,

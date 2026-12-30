@@ -53,6 +53,9 @@ button{font:inherit; color:inherit; cursor:pointer}
 .btn.icon.busy svg{animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 .node{color:var(--muted); white-space:nowrap; font-variant-numeric:tabular-nums}
+.delay-good{color:var(--proxy)}
+.delay-warn{color:#f0c36a}
+.delay-bad{color:#f08a80}
 
 .split{position:relative; display:inline-flex}
 .split .btn:first-child{border-radius:var(--radius) 0 0 var(--radius)}
@@ -88,12 +91,18 @@ main{flex:1; display:flex; flex-direction:column; min-height:0; padding:18px 22p
 .kpi-label{display:block; color:var(--muted); font-size:12px}
 .kpi-value{display:block; margin-top:6px; font-size:24px; font-weight:600; font-variant-numeric:tabular-nums}
 .kpi-value.small{font-size:14px; font-weight:500; margin-top:10px}
-.remind{border:1px solid rgba(239,170,23,.35);background:rgba(239,170,23,.08);color:#f0c36a;border-radius:var(--radius);padding:10px 14px;font-size:13px}
+.kpi-bar{height:4px; border-radius:999px; background:rgba(255,255,255,.08); margin-top:10px; overflow:hidden}
+.kpi-bar-fill{height:100%; background:var(--proxy); border-radius:999px; transition:width .3s ease}
+.remind{display:flex;align-items:center;gap:12px;border:1px solid rgba(239,170,23,.35);background:rgba(239,170,23,.08);color:#f0c36a;border-radius:var(--radius);padding:10px 14px;font-size:13px}
 .remind.danger{border-color:rgba(232,70,58,.4);background:rgba(232,70,58,.1);color:#f08a80}
+.remind.calm{border-color:var(--line);background:var(--panel);color:var(--muted)}
+.remind .btn{margin-left:auto;padding:3px 12px;font-size:12px}
 
 .panel{flex:1; display:grid; grid-template-columns:340px 1fr; gap:12px; min-height:0}
 .col{background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); display:flex; flex-direction:column; min-height:0}
 .col-head{padding:12px 14px; border-bottom:1px solid var(--line); display:flex; flex-direction:column; gap:10px}
+.col-head-row{display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap}
+.col-head-info{display:flex; flex-direction:column; gap:3px; min-width:0}
 .col-head .title{font-weight:600; font-size:13px}
 .col-head .sub{color:var(--muted); font-size:12px}
 
@@ -119,7 +128,10 @@ input[type=search]:focus{border-color:rgba(255,255,255,.2)}
 .light.proxy{background:var(--proxy); box-shadow:0 0 0 3px rgba(52,211,153,.15)}
 .light.direct{background:var(--direct)}
 .app-name{flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-.app-meta{color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums}
+.app-speed{font-size:11px; color:var(--proxy); font-variant-numeric:tabular-nums; white-space:nowrap}
+.app-meta{display:flex; align-items:center; gap:6px; color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap}
+.app-meta .m-proxy{color:var(--proxy)}
+.app-meta .m-direct{color:var(--muted)}
 .app.off .app-name{color:var(--faint)}
 
 .detail{flex:1; overflow:auto; padding:6px 14px 14px}
@@ -130,15 +142,18 @@ th{
   padding:10px 12px; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--panel);
 }
 th.num{text-align:right}
-td{padding:10px 12px; border-bottom:1px solid rgba(255,255,255,.05); vertical-align:top; word-break:break-all; line-height:1.45}
+td{padding:10px 12px; border-bottom:1px solid rgba(255,255,255,.05); vertical-align:top; overflow-wrap:anywhere; line-height:1.45}
 tbody tr:hover td{background:rgba(255,255,255,.025)}
-td.num{text-align:right; font-variant-numeric:tabular-nums}
+td.num{text-align:right; font-variant-numeric:tabular-nums; overflow-wrap:normal}
 .rate{color:var(--text)}
+.rate.active{color:var(--proxy); font-weight:500}
 .rate.idle{color:var(--faint)}
 .cell-sub{margin-top:2px; font-size:12px; color:var(--faint); font-variant-numeric:tabular-nums}
 .tag{display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; white-space:nowrap}
 .tag.proxy{color:var(--proxy); background:rgba(52,211,153,.12)}
 .tag.direct{color:var(--muted); background:rgba(255,255,255,.06)}
+.tag.node{color:#93c5fd; background:rgba(59,130,246,.12)}
+.rule-text{font-size:12px; color:var(--muted)}
 .host{font-weight:500}
 .mono{font-family:ui-monospace,Consolas,monospace; font-size:12px; color:var(--muted)}
 .empty{padding:28px 8px; color:var(--muted); text-align:center}
@@ -163,7 +178,7 @@ td.num{text-align:right; font-variant-numeric:tabular-nums}
       <div id="node-menu" class="menu" hidden></div>
     </div>
     <button id="btn-stop" class="btn">停止代理</button>
-    <button id="btn-refresh" class="btn icon" title="重新测速，切换到最快的节点" aria-label="重新测速，切换到最快的节点">
+    <button id="btn-refresh" class="btn icon" title="重新测速，切换到最稳定的节点" aria-label="重新测速，切换到最稳定的节点">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
     </button>
     <button id="btn-quit" class="btn danger">强制关闭</button>
@@ -180,7 +195,7 @@ td.num{text-align:right; font-variant-numeric:tabular-nums}
 </dialog>
 
 <main>
-  <div id="remind" class="remind" hidden></div>
+  <div id="remind" class="remind" hidden><span id="remind-text"></span><button id="btn-renew" class="btn" title="打开续费页面" aria-label="打开续费页面">续费</button></div>
   <section class="kpis">
     <div class="kpi"><span class="kpi-label">走代理连接</span><span id="kpi-proxied" class="kpi-value">0</span></div>
     <div class="kpi"><span class="kpi-label">直连连接</span><span id="kpi-direct" class="kpi-value">0</span></div>
@@ -352,19 +367,21 @@ function renderRemind(){
   const r = S.data.remind;
   const el = $('remind');
   if(!r || !r.enabled || !r.expiry){ el.hidden = true; return; }
+  const text = $('remind-text');
+  el.hidden = false;
   if(r.days_left < 0){
-    el.hidden = false; el.className = 'remind danger';
-    el.textContent = `服务已于 ${r.expiry} 到期，请尽快续费`;
-    return;
-  }
-  if(r.warn){
-    el.hidden = false; el.className = 'remind';
-    el.textContent = r.days_left === 0
+    el.className = 'remind danger';
+    text.textContent = `服务已于 ${r.expiry} 到期，请尽快续费`;
+  } else if(r.warn){
+    el.className = 'remind';
+    text.textContent = r.days_left === 0
       ? `服务今天到期（${r.expiry}）`
       : `服务将于 ${r.days_left} 天后到期（${r.expiry}）`;
-    return;
+  } else {
+    // 还没到提醒期：淡色显示到期日，续费入口始终留在这里
+    el.className = 'remind calm';
+    text.textContent = `服务到期时间 ${r.expiry}（还剩 ${r.days_left} 天）`;
   }
-  el.hidden = true;
 }
 
 function render(){
@@ -410,12 +427,13 @@ async function postJson(path, body){
 
 $('btn-start').onclick = () => post('/api/core/start');
 $('btn-stop').onclick = () => post('/api/core/stop');
+let _nodePoll = null;
 $('btn-node').onclick = async e => {
   e.stopPropagation();
   const menu = $('node-menu');
   if(!menu.hidden){ menu.hidden = true; return; }
   menu.hidden = false;
-  menu.innerHTML = '<div class="menu-item">正在测速…</div>';
+  menu.innerHTML = '<div class="menu-item">加载中…</div>';
   let data;
   try{
     data = await (await fetch('/api/nodes', {cache:'no-store'})).json();
@@ -425,9 +443,31 @@ $('btn-node').onclick = async e => {
   }
   const item = (name, label, delay, selected) =>
     `<div class="menu-item${selected ? ' sel' : ''}" data-name="${name}"><span>${label}</span><span class="delay">${delay}</span></div>`;
+  // 立刻弹出完整列表：有缓存数字就直接显示，没有的先占位，数字随后在后台刷新
   menu.innerHTML =
-    item('', '自动选择（最快）', data.running ? '' : '未运行', data.selected === '')
-    + data.nodes.map(n => item(n.name, n.name, n.delay ? n.delay + ' ms' : '—', data.selected === n.name)).join('');
+    item('', '自动选择（最稳定）', data.running ? '' : '未运行', data.selected === '')
+    + data.nodes.map(n => item(n.name, n.name, n.delay ? n.delay + ' ms' : '…', data.selected === n.name)).join('');
+  // 触发后台测速，然后轮询把数字逐个填上
+  try{ await fetch('/api/nodes/refresh', {method:'POST'}); }catch(err){}
+  const cells = {};
+  menu.querySelectorAll('.menu-item[data-name]').forEach(el => { if(el.dataset.name) cells[el.dataset.name] = el.querySelector('.delay'); });
+  clearInterval(_nodePoll);
+  let tries = 0;
+  _nodePoll = setInterval(async () => {
+    tries++;
+    if(menu.hidden || tries > 24){ clearInterval(_nodePoll); return; }
+    let d;
+    try{ d = await (await fetch('/api/nodes', {cache:'no-store'})).json(); }catch(err){ return; }
+    let pending = false;
+    d.nodes.forEach(n => {
+      const c = cells[n.name];
+      if(!c) return;
+      if(n.delay){ c.textContent = n.delay + ' ms'; }
+      else if(!d.refreshing){ c.textContent = '—'; }
+      else { pending = true; }
+    });
+    if(!pending) clearInterval(_nodePoll);
+  }, 500);
 };
 $('node-menu').onclick = e => {
   e.stopPropagation();
@@ -455,6 +495,7 @@ $('btn-refresh').onclick = async () => {
   btn.disabled = false;
   tick();
 };
+$('btn-renew').onclick = () => post('/api/remind/open');
 $('btn-quit').onclick = () => $('quit-dialog').showModal();
 $('btn-quit-cancel').onclick = () => $('quit-dialog').close();
 $('btn-quit-ok').onclick = () => { $('quit-dialog').close(); post('/api/app/quit'); };

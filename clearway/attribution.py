@@ -12,6 +12,7 @@ import json
 import time
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from . import winapi
@@ -88,6 +89,7 @@ class Attribution:
         self.api_url = f"http://{api['address']}/connections"
         self.api_secret = api.get("secret", "")
         self.mixed_port = int(self.cfg["inbounds"]["mixed_port"])
+        self.core_exe = Path(self.cfg["core"]["path"]).name.lower()
         self.watchlist = [w.lower() for w in self.cfg["panel"].get("watchlist", [])]
         self._last_bytes: dict[tuple[int, str, str], tuple[int, int]] = {}
         self._last_time: float | None = None
@@ -164,6 +166,12 @@ class Attribution:
         for conn in conns:
             name = names.get(conn.pid)
             if not name:
+                continue
+            # 跳过代理内核自身连接（避免把内核转发出的连接重复算作直连）
+            if name.lower() == self.core_exe:
+                continue
+            # 跳过本机回环 IPC 连接（连向 mixed_port 的显式代理除外）
+            if conn.remote_ip in ("127.0.0.1", "::1") and conn.remote_port != self.mixed_port:
                 continue
             info = self._lookup(conn, by_dst, by_src)
             via = bool(info["proxied"])
