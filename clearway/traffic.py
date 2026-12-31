@@ -39,9 +39,15 @@ class Traffic:
         try:
             with urllib.request.urlopen(url, timeout=10) as resp:
                 payload = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError
+            payload = {key: int(payload[key]) for key in
+                       ("monthly_bw_limit_b", "bw_counter_b", "bw_reset_day_of_month")}
+            if min(payload.values()) < 0 or payload["bw_reset_day_of_month"] > 31:
+                raise ValueError
         except Exception as exc:
             with self._lock:
-                self._error = f"查询流量失败：{exc}"
+                self._error = f"查询流量失败：{type(exc).__name__}"
             return
 
         with self._lock:

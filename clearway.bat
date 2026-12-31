@@ -3,12 +3,16 @@ setlocal
 cd /d "%~dp0"
 
 rem TUN mode needs administrator rights; re-launch elevated if started directly
-net session >nul 2>&1
+python -c "from clearway.config import load_config; import sys; sys.exit(int(load_config()['inbounds'].get('tun',True)))"
+if not errorlevel 1 goto launch
+powershell -NoProfile -Command "if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 0 } else { exit 1 }"
 if %errorlevel% neq 0 (
     powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Start-Process -FilePath '%~f0' -Verb RunAs } catch { exit 1 }" || exit /b 1
     exit /b 0
 )
 
+:launch
+if not exist runtime mkdir runtime
 rem Run detached with pythonw so that closing windows never stops the service.
 where pythonw >nul 2>&1
 if %errorlevel% equ 0 (
@@ -22,11 +26,4 @@ if %errorlevel% equ 0 (
     start "" python -m clearway app
 )
 
-rem Make sure the service really came up; errors go to runtime\launcher.log (this window may be hidden).
-timeout /t 4 /nobreak >nul
-powershell -NoProfile -Command "try { (Invoke-WebRequest -Uri 'http://127.0.0.1:8787/' -UseBasicParsing -TimeoutSec 3).StatusCode } catch { exit 1 }" >nul 2>&1
-if %errorlevel% neq 0 (
-    if not exist runtime mkdir runtime
-    >> "runtime\launcher.log" echo [%date% %time%] service did not start, see runtime\app.log
-)
 exit /b 0

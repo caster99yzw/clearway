@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import winapi
-from .config import load_config
+from .config import LOCAL_HTTP, load_config
 
 MAX_CONNS = 400
 # 两次采样间隔超出这个范围就不计算速度（间隔太长说明不是连续轮询，差值没有意义）
@@ -87,7 +87,8 @@ class Attribution:
         self.cfg = cfg or load_config()
         api = self.cfg["clash_api"]
         self.api_url = f"http://{api['address']}/connections"
-        self.api_secret = api.get("secret", "")
+        self._names = {}
+        self._names_at = 0.0
         self.mixed_port = int(self.cfg["inbounds"]["mixed_port"])
         self.core_exe = Path(self.cfg["core"]["path"]).name.lower()
         self.watchlist = [w.lower() for w in self.cfg["panel"].get("watchlist", [])]
@@ -96,10 +97,11 @@ class Attribution:
 
     def _fetch_api(self) -> list[dict[str, Any]] | None:
         req = urllib.request.Request(self.api_url)
-        if self.api_secret:
-            req.add_header("Authorization", f"Bearer {self.api_secret}")
+        secret = self.cfg["clash_api"].get("secret", "")
+        if secret:
+            req.add_header("Authorization", f"Bearer {secret}")
         try:
-            with urllib.request.urlopen(req, timeout=1.5) as resp:
+            with LOCAL_HTTP.open(req, timeout=1.5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except Exception:
             return None
@@ -111,8 +113,12 @@ class Attribution:
     ) -> tuple[dict[tuple[str, int], dict[str, Any]], dict[int, dict[str, Any]]]:
         by_dst: dict[tuple[str, int], dict[str, Any]] = {}
         by_src: dict[int, dict[str, Any]] = {}
+        ambiguous = set()
+        duplicate_sources = set()
         for item in api_conns or []:
             meta = item.get("metadata") or {}
+            if str(meta.get("network", "tcp")).lower() != "tcp":
+                continue
             info = {
                 "proxied": _is_proxied(item),
                 "host": meta.get("host") or "",
@@ -125,10 +131,19 @@ class Attribution:
             dst_port = _to_int(meta.get("destinationPort"))
             info["metered"] = True
             if dst_ip and dst_port:
-                by_dst[(dst_ip, dst_port)] = info
+                key = (dst_ip, dst_port)
+                if key in by_dst:
+                    ambiguous.add(key)
+                by_dst[key] = info
             src_port = _to_int(meta.get("sourcePort"))
             if src_port:
+                if src_port in by_src:
+                    duplicate_sources.add(src_port)
                 by_src[src_port] = info
+        for port in duplicate_sources:
+            by_src.pop(port, None)
+        for key in ambiguous:
+            by_dst.pop(key, None)
         return by_dst, by_src
 
     def _lookup(
@@ -137,6 +152,8 @@ class Attribution:
         by_dst: dict[tuple[str, int], dict[str, Any]],
         by_src: dict[int, dict[str, Any]],
     ) -> dict[str, Any]:
+        if conn.local_port in by_src:
+            return by_src[conn.local_port]
         if conn.remote_ip in ("127.0.0.1", "::1") and conn.remote_port == self.mixed_port:
             return {
                 "proxied": True,
@@ -148,15 +165,17 @@ class Attribution:
             }
         key = (conn.remote_ip, conn.remote_port)
         if key in by_dst:
-            return by_dst[key]
-        if conn.local_port in by_src:
-            return by_src[conn.local_port]
+            return by_dst.pop(key)
         return {"proxied": False, "host": "", "up": 0, "down": 0, "chain": "", "rule": ""}
 
     def snapshot(self, core_running: bool = False) -> Snapshot:
         conns = winapi.tcp_connections()
-        names = winapi.processes()
-        api_conns = self._fetch_api()
+        if time.monotonic() - self._names_at >= 2 or not self._names:
+            self._names = winapi.processes()
+            self._names_at = time.monotonic()
+        names = self._names
+        api_conns = self._fetch_api() if core_running else None
+        seen = set()
         by_dst, by_src = self._api_index(api_conns)
 
         agg: dict[str, ProcStatus] = {}
@@ -174,6 +193,11 @@ class Attribution:
             if conn.remote_ip in ("127.0.0.1", "::1") and conn.remote_port != self.mixed_port:
                 continue
             info = self._lookup(conn, by_dst, by_src)
+            if info.get("metered"):
+                if id(info) in seen:
+                    info = dict(info, metered=False, up=0, down=0)
+                else:
+                    seen.add(id(info))
             via = bool(info["proxied"])
 
             status = agg.setdefault(name.lower(), ProcStatus(name=name))
@@ -185,7 +209,7 @@ class Attribution:
                 status.direct += 1
                 total_direct += 1
 
-            if len(details) < MAX_CONNS:
+            if len(details) < MAX_CONNS or info.get("metered"):
                 details.append(
                     ConnStatus(
                         proc=name,
@@ -204,7 +228,8 @@ class Attribution:
 
         for watched in self.watchlist:
             if watched not in agg:
-                agg[watched] = ProcStatus(name=watched, running=False)
+                pids = {pid for pid, name in names.items() if name.lower() == watched}
+                agg[watched] = ProcStatus(name=watched, running=bool(pids), pids=pids)
 
         # 速度 = 本次与上次采样的字节差 / 时间差；只有内核记录了字节数的连接才算得出来
         now = time.monotonic()
@@ -212,6 +237,7 @@ class Attribution:
         fresh = elapsed is not None and 0 < elapsed <= MAX_RATE_INTERVAL
         current: dict[tuple[int, str, str], tuple[int, int]] = {}
         total_up_rate = total_down_rate = 0.0
+        self.deltas = {}
         for item in details:
             key = (item.pid, item.local, item.remote)
             if not item.metered:
@@ -221,6 +247,9 @@ class Attribution:
             if fresh and previous:
                 item.up_rate = max(0.0, item.up - previous[0]) / elapsed
                 item.down_rate = max(0.0, item.down - previous[1]) / elapsed
+                delta = self.deltas.setdefault(item.proc, [0, 0])
+                delta[0] += max(0, item.up - previous[0])
+                delta[1] += max(0, item.down - previous[1])
                 total_up_rate += item.up_rate
                 total_down_rate += item.down_rate
                 owner = agg.get(item.proc.lower())
@@ -238,7 +267,7 @@ class Attribution:
             core_running=core_running,
             api_ok=api_conns is not None,
             procs=sorted(agg.values(), key=sort_key),
-            conns=details,
+            conns=details[:MAX_CONNS],
             total_proxied=total_proxied,
             total_direct=total_direct,
             total_up_rate=total_up_rate,

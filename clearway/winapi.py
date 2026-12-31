@@ -58,7 +58,7 @@ class PROCESSENTRY32(ctypes.Structure):
         ("th32ParentProcessID", wintypes.DWORD),
         ("pcPriClassBase", ctypes.c_long),
         ("dwFlags", wintypes.DWORD),
-        ("szExeFile", ctypes.c_char * 260),
+        ("szExeFile", wintypes.WCHAR * 260),
     ]
 
 
@@ -83,10 +83,10 @@ iphlpapi.GetExtendedTcpTable.restype = wintypes.ULONG
 
 kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
 kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-kernel32.Process32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
-kernel32.Process32First.restype = wintypes.BOOL
-kernel32.Process32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
-kernel32.Process32Next.restype = wintypes.BOOL
+kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
+kernel32.Process32FirstW.restype = wintypes.BOOL
+kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32)]
+kernel32.Process32NextW.restype = wintypes.BOOL
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
 
@@ -171,10 +171,10 @@ def processes() -> dict[int, str]:
     entry = PROCESSENTRY32()
     entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
     try:
-        ok = kernel32.Process32First(snap, ctypes.byref(entry))
+        ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
         while ok:
-            out[entry.th32ProcessID] = entry.szExeFile.decode("utf-8", "replace")
-            ok = kernel32.Process32Next(snap, ctypes.byref(entry))
+            out[entry.th32ProcessID] = entry.szExeFile
+            ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snap)
     return out

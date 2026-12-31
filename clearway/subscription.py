@@ -14,6 +14,7 @@ import urllib.request
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .config import persist, serialized
 from .config import NODES_PATH
 
 DEFAULT_SUBSCRIPTION_URL = "https://justmysocks6.net/members/getsub.php"
@@ -65,6 +66,11 @@ def parse_nodes(text: str) -> list[dict[str, Any]]:
     nodes: list[dict[str, Any]] = []
     for line in text.splitlines():
         line = line.strip()
+        if line.startswith("ss://") and "@" not in line.split("#")[0]:
+            encoded, sep, label = line[5:].partition("#")
+            decoded = _decode(encoded)
+            if "@" in decoded:
+                line = "ss://" + decoded + sep + label
         parts = urlsplit(line)
         if line.startswith("vless://"):
             query = parse_qs(parts.query)
@@ -92,7 +98,8 @@ def parse_nodes(text: str) -> list[dict[str, Any]]:
         elif line.startswith("ss://"):
             host, port = _host_port(parts)
             # 兼容两种写法：base64(加密方式:密码)@主机:端口，以及整体编码的 base64(加密方式:密码@主机:端口)
-            userinfo = _decode(parts.netloc.partition("@")[0]).partition("@")[0]
+            encoded = unquote(parts.netloc.rpartition("@")[0])
+            userinfo = encoded if ":" in encoded else _decode(encoded)
             method, _, password = userinfo.partition(":")
             nodes.append(
                 {
@@ -125,6 +132,7 @@ def fetch_nodes(cfg: dict[str, Any]) -> list[dict[str, Any]]:
     return nodes
 
 
+@serialized
 def save_nodes(nodes: list[dict[str, Any]]) -> bool:
     """写入 nodes.json；内容没有变化时不写，返回是否有变化。"""
     if NODES_PATH.exists():
@@ -134,7 +142,5 @@ def save_nodes(nodes: list[dict[str, Any]]) -> bool:
             current = None
         if current == nodes:
             return False
-    NODES_PATH.write_text(
-        json.dumps({"nodes": nodes}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
+    persist(NODES_PATH, {"nodes": nodes})
     return True

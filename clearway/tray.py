@@ -195,6 +195,8 @@ class Tray:
     ) -> None:
         self.tooltip = tooltip
         self.menu = [(1000 + index, label, cb) for index, (label, cb) in enumerate(menu)]
+        self.base_menu = self.menu
+        self.choices = lambda: []
         self.on_open = on_open
         self.state_provider = state_provider
         self.icons = icons or {}
@@ -240,6 +242,8 @@ class Tray:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _show_menu(self, hwnd: int) -> None:
+        extra = [(2000+i, label, action) for i, (label, action) in enumerate(self.choices())]
+        self.menu = self.base_menu[:-2] + extra + self.base_menu[-2:]
         menu = user32.CreatePopupMenu()
         for item_id, label, _ in self.menu:
             if label == "-":
@@ -288,6 +292,19 @@ class Tray:
 
         if self.state_provider and self.tick_ms:
             user32.SetTimer(self.hwnd, 1, self.tick_ms, None)
+
+    def notify(self, text):
+        if not self.icon_added or not self.nid:
+            return
+        data = NOTIFYICONDATAW()
+        data.cbSize = ctypes.sizeof(data)
+        data.hWnd = self.hwnd
+        data.uID = 1
+        data.uFlags = 0x10  # NIF_INFO
+        data.dwInfoFlags = 2
+        data.szInfoTitle = "Clearway"
+        data.szInfo = text[:240]
+        shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(data))
 
     def _tip(self, running: bool) -> str:
         return f"{self.tooltip} · {'代理运行中' if running else '代理未运行'}"

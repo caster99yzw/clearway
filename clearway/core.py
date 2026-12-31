@@ -7,6 +7,14 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import secrets
+import tempfile
+import threading
+import msvcrt
+from contextlib import contextmanager
+from . import process
+from .config import ROOT, atomic, LOCAL_HTTP
 import subprocess
 import time
 import urllib.request
@@ -21,11 +29,31 @@ RULE_SETS = {
     "geoip-cn": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
 }
 TEST_URL = "https://www.gstatic.com/generate_204"
-TEST_TIMEOUT_MS = 8000
+TEST_TIMEOUT_MS = 5000
+BUNDLED_HASH = "6d35e8635c7956f69cdd63abfcdaee1ce6937f176a34458f05c7b0ae0ce6d926"
+_management = threading.RLock()
 
 
 class CoreError(RuntimeError):
     pass
+
+
+@contextmanager
+def lifecycle():
+    """Serialize launches and stops across the tray, CLI and test core."""
+    with _management:
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        with (RUNTIME_DIR / "lifecycle.lock").open("a+b") as lock:
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise CoreError("另一个进程正在启停内核，请稍后重试") from exc
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 class Core:
@@ -36,7 +64,13 @@ class Core:
         probe: bool = False,
     ) -> None:
         self.cfg = cfg or load_config()
+        self._child = None
         self._nodes = nodes
+        self._fixed = nodes is not None
+        api = self.cfg["clash_api"]
+        if api["address"].split(":")[0] not in ("127.0.0.1", "localhost"):
+            raise CoreError("内核控制接口必须绑定本机")
+        self._configured_secret = api.get("secret", "")
         self._force_global = False
         # probe：只用来测速的临时内核，文件和正式内核分开存放
         self.probe = probe
@@ -44,6 +78,15 @@ class Core:
         self.config_path = RUNTIME_DIR / ("probe.json" if probe else "singbox.json")
         self.log_path = RUNTIME_DIR / ("probe.log" if probe else "singbox.log")
         self.pid_path = RUNTIME_DIR / ("probe.pid" if probe else "core.pid")
+
+        if not self._fixed and self.pid_path.exists() and self.config_path.exists() and self.running_pid():
+            try:
+                active = json.loads(self.config_path.read_text("utf-8"))
+                api["secret"] = active["experimental"]["clash_api"]["secret"]
+                self._force_global = (self.cfg["route"].get("mode") == "split"
+                                      and not active["route"].get("rule_set"))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
 
     @property
     def nodes(self) -> list[dict[str, Any]]:
@@ -88,8 +131,12 @@ class Core:
         return out
 
     def build_config(self) -> dict[str, Any]:
+        if self.cfg["route"].get("mode", "split") not in ("global", "split"):
+            raise CoreError("未知的路由模式")
         if not self.nodes:
             raise CoreError("nodes.json 里没有可用节点")
+        if self.cfg["route"].get("node") and self.proxy_tag() == "proxy":
+            raise CoreError("指定节点已不在订阅中，请重新选择节点或改用自动模式")
 
         node_tags: list[str] = []
         outbounds: list[dict[str, Any]] = []
@@ -97,20 +144,13 @@ class Core:
             tag = f"node-{index}"
             outbounds.append(self._node_outbound(node, tag))
             node_tags.append(tag)
-        pinned = self.proxy_tag() != "proxy"
-        if not pinned:
-            # 自动模式用可手动切换的分组：节点由 Clearway 按多次测速的稳定性来选，
-            # 而不是内核一次测速取最快；启动时先用上次选中的节点
-            last = self._tag_for(self.cfg["route"].get("auto_node")) or node_tags[0]
-            outbounds.insert(
-                0,
-                {
-                    "type": "selector",
-                    "tag": "proxy",
-                    "outbounds": node_tags,
-                    "default": last,
-                },
-            )
+        last = self._tag_for(self.cfg["route"].get("node")) or self._tag_for(
+            self.cfg["route"].get("auto_node")
+        )
+        outbounds.insert(0, {
+            "type": "selector", "tag": "proxy", "outbounds": node_tags,
+            "default": last or node_tags[0],
+        })
         outbounds.append({"type": "direct", "tag": "direct"})
 
         inb = self.cfg["inbounds"]
@@ -133,13 +173,13 @@ class Core:
                         "address": [inb.get("tun_address", "172.19.0.1/30")],
                         "auto_route": True,
                         "strict_route": bool(inb.get("strict_route", True)),
-                        "stack": "system",
+                        "stack": inb.get("stack", "system"),
                     }
                 )
 
         dns: dict[str, Any] = {
             "servers": [
-                {"tag": "dns-remote", "type": "tls", "server": "1.1.1.1", "detour": self.proxy_tag()},
+                {"tag": "dns-remote", "type": "tls", "server": "1.1.1.1", "detour": "proxy"},
                 {"tag": "dns-local", "type": "udp", "server": "223.5.5.5"},
             ],
             "final": "dns-remote",
@@ -161,7 +201,7 @@ class Core:
                 {"ip_is_private": True, "action": "route", "outbound": "direct"},
                 *process_rules,
             ],
-            "final": self.proxy_tag(),
+            "final": "proxy",
             "auto_detect_interface": True,
             "default_domain_resolver": "dns-local",
         }
@@ -176,7 +216,7 @@ class Core:
                     "type": "remote",
                     "format": "binary",
                     "url": url,
-                    "download_detour": self.proxy_tag(),
+                    "download_detour": "proxy",
                 }
                 for tag, url in RULE_SETS.items()
             ]
@@ -184,7 +224,7 @@ class Core:
 
         api = self.cfg["clash_api"]
         return {
-            "log": {"level": "info", "timestamp": True},
+            "log": {"level": "warn", "timestamp": True},
             "dns": dns,
             "inbounds": inbounds,
             "outbounds": outbounds,
@@ -201,23 +241,28 @@ class Core:
             },
         }
 
-    def write_config(self) -> Path:
-        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-        self.config_path.write_text(
-            json.dumps(self.build_config(), indent=2, ensure_ascii=False), encoding="utf-8"
-        )
-        return self.config_path
+    def verify_binary(self):
+        if not self.core_path.is_file():
+            raise CoreError("找不到 sing-box")
+        digest = hashlib.sha256(self.core_path.read_bytes()).hexdigest()
+        expected = self.cfg["core"].get("sha256")
+        if not expected and self.core_path.resolve() == (ROOT / "bin/sing-box.exe").resolve():
+            expected = BUNDLED_HASH
+        if not expected or digest != expected.lower():
+            raise CoreError("内核摘要不符合预期，请核对 core.sha256")
+        return digest
 
     def check(self) -> tuple[bool, str]:
-        """用 sing-box check 校验生成的配置，返回 (是否通过, 输出)。"""
-        path = self.write_config()
-        proc = subprocess.run(
-            [str(self.core_path), "check", "-c", str(path)],
-            capture_output=True,
-            text=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        return proc.returncode == 0, (proc.stdout + proc.stderr).strip()
+        self.verify_binary()
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=RUNTIME_DIR) as folder:
+            path = Path(folder) / "check.json"
+            atomic(path, json.dumps(self.build_config()))
+            proc = subprocess.run(
+                [str(self.core_path), "check", "-c", str(path)], timeout=15,
+                capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        return proc.returncode == 0, "" if not proc.returncode else "内核配置校验失败"
 
     def api_get(self, path: str, timeout: float = 2.0) -> dict[str, Any] | None:
         """调用内核的 Clash API；内核没响应时返回 None。"""
@@ -227,7 +272,7 @@ class Core:
         if secret:
             headers["Authorization"] = f"Bearer {secret}"
         try:
-            with urllib.request.urlopen(
+            with LOCAL_HTTP.open(
                 urllib.request.Request(base + path, headers=headers), timeout=timeout
             ) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -249,7 +294,7 @@ class Core:
             method="PUT",
         )
         try:
-            with urllib.request.urlopen(request, timeout=5):
+            with LOCAL_HTTP.open(request, timeout=5):
                 pass
         except Exception:
             return False
@@ -257,17 +302,19 @@ class Core:
 
     def describe(self, tag: str) -> str:
         """把内核里的节点标签（node-4）换成 nodes.json 里的名字，便于辨认。"""
-        index = int(tag.removeprefix("node-")) - 1 if tag.startswith("node-") else -1
+        index = int(tag[5:]) - 1 if tag.startswith("node-") and tag[5:].isdecimal() else -1
         if 0 <= index < len(self.nodes) and self.nodes[index].get("name"):
             return str(self.nodes[index]["name"])
         return tag
 
     def proxy_tag(self) -> str:
-        """流量最终交给哪个出站：手动指定节点时是那个节点本身，否则是自动测速分组。"""
+        """手动模式返回目标标签，自动模式返回选择器。"""
         return self._tag_for(self.cfg["route"].get("node")) or "proxy"
 
     def _tag_for(self, name: Any) -> str:
         """按节点名找内核里的标签；找不到返回空字符串。"""
+        if not name:
+            return ""
         for index, node in enumerate(self.nodes, start=1):
             if node.get("name") == name:
                 return f"node-{index}"
@@ -303,62 +350,106 @@ class Core:
             None,
         )
 
-    def running_pid(self) -> int | None:
-        if not self.pid_path.exists():
-            return None
+    def _record(self):
         try:
-            pid = int(self.pid_path.read_text(encoding="utf-8").strip())
-        except ValueError:
-            return None
-        return pid if pid in winapi.processes() else None
+            fields = self.pid_path.read_text("utf-8").split()
+            if len(fields) in (1, 2):
+                pid = int(fields[0])
+                stamp = int(fields[1]) if len(fields) == 2 else 0
+                if 0 < pid <= 0xFFFFFFFF and stamp >= 0:
+                    return pid, stamp
+        except (FileNotFoundError, ValueError):
+            pass
+        return 0, 0
 
-    def _launch(self) -> subprocess.Popen[bytes]:
-        path = self.write_config()
-        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-        with open(self.log_path, "a", encoding="utf-8") as log:
-            # sing-box 是控制台程序，从 pythonw 启动会自己弹黑窗口；CREATE_NO_WINDOW 让它静默运行
-            return subprocess.Popen(
-                [str(self.core_path), "run", "-c", str(path)],
-                stdout=log,
-                stderr=log,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    def running_pid(self) -> int | None:
+        child = self._child
+        if child is not None:
+            child.poll()
+        pid, stamp = self._record()
+        return pid if pid and process.inspect(pid, self.core_path, stamp) else None
+
+    def _launch(self):
+        ok, message = self.check()
+        if not ok:
+            raise CoreError(message)
+        atomic(self.config_path, json.dumps(self.build_config(), ensure_ascii=False))
+        if self.log_path.exists() and self.log_path.stat().st_size > 2_000_000:
+            self.log_path.replace(self.log_path.with_suffix(".log.old"))
+        with self.log_path.open("ab") as log:
+            offset = log.tell()
+            proc = subprocess.Popen(
+                [str(self.core_path), "run", "-c", str(self.config_path)],
+                stdout=log, stderr=log, creationflags=subprocess.CREATE_NO_WINDOW,
             )
+        try:
+            deadline = time.monotonic() + 25
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    with self.log_path.open("rb") as log:
+                        log.seek(offset)
+                        error = log.read().lower()
+                    if any(term in error for term in (b"rule-set", b"rule set", b"rule_set")):
+                        raise RuleFailure("分流规则加载失败")
+                    raise CoreError("内核启动失败，请检查端口、权限和内核日志")
+                if self.api_get("/version", timeout=0.4):
+                    target = self._tag_for(self.cfg["route"].get("node"))
+                    if target and not self.api_select(target):
+                        raise CoreError("指定节点未生效")
+                    actual, stamp = process.identity(int(proc._handle))
+                    if actual != self.core_path.resolve() or proc.poll() is not None:
+                        raise CoreError("无法核实内核身份")
+                    atomic(self.pid_path, f"{proc.pid} {stamp}")
+                    self._child = proc
+                    return proc.pid
+                time.sleep(0.15)
+            raise CoreError("等待内核就绪超时")
+        except BaseException:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            raise
 
     def start(self) -> int:
-        if not self.core_path.exists():
-            raise CoreError(f"找不到 sing-box：{self.core_path}")
-        if self.running_pid():
-            raise CoreError("内核已在运行")
-        if self.cfg["inbounds"].get("tun", True) and not winapi.is_admin():
-            raise CoreError("TUN 模式需要管理员权限：请以管理员身份运行终端，或在 config.json 里把 tun 设为 false")
-
-        proc = self._launch()
-        if self.probe:
-            # 测速内核的接口一有响应就可以用，不必固定等待
-            for _ in range(30):
-                if proc.poll() is not None or self.api_get("/version", timeout=0.5):
-                    break
-                time.sleep(0.1)
-        else:
-            time.sleep(1.5)
-        if proc.poll() is not None and self.cfg["route"].get("mode", "split") == "split":
-            # 分流规则集（GitHub 上的 geosite/geoip）拉不下来时退回全局代理，先保证能连上
-            self._force_global = True
-            with open(self.log_path, "a", encoding="utf-8") as log:
-                log.write("clearway: 分流规则集不可用，已退回全局代理模式重启\n")
-            proc = self._launch()
-            time.sleep(1.5)
-
-        if proc.poll() is not None:
-            raise CoreError(f"内核启动失败，日志见 {self.log_path}")
-        self.pid_path.write_text(str(proc.pid), encoding="utf-8")
-        return proc.pid
+        with lifecycle():
+            if self.running_pid():
+                raise CoreError("内核已在运行")
+            self.pid_path.unlink(missing_ok=True)
+            if self.cfg["inbounds"].get("tun", True) and not winapi.is_admin():
+                raise CoreError("TUN 模式需要管理员权限")
+            if not self._fixed:
+                self.reload_nodes()
+            self._force_global = False
+            self.cfg["clash_api"]["secret"] = self._configured_secret or secrets.token_urlsafe(32)
+            try:
+                try:
+                    return self._launch()
+                except RuleFailure:
+                    if self.cfg["route"].get("mode", "split") != "split":
+                        raise
+                    self._force_global = True
+                    return self._launch()
+            except BaseException:
+                if not self.pid_path.exists():
+                    self.config_path.unlink(missing_ok=True)
+                raise
 
     def stop(self) -> bool:
-        pid = self.running_pid()
-        if not pid:
+        with lifecycle():
+            pid, stamp = self._record()
+            try:
+                stopped = bool(pid and process.inspect(pid, self.core_path, stamp, True))
+            except (RuntimeError, OSError) as exc:
+                raise CoreError("未能确认内核退出，已保留进程记录") from exc
+            if self._child is not None:
+                self._child.poll()
+                self._child = None
             self.pid_path.unlink(missing_ok=True)
-            return False
-        subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"], capture_output=True)
-        self.pid_path.unlink(missing_ok=True)
-        return True
+            self.config_path.unlink(missing_ok=True)
+            if not self._fixed:
+                self.reload_nodes()
+            return stopped
+
+
+class RuleFailure(CoreError):
+    pass

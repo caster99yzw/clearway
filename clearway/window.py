@@ -115,7 +115,7 @@ class AppWindow:
             for hwnd, pid in matches:
                 if pid == self.proc.pid:
                     return hwnd
-        return matches[0][0]
+        return next((hwnd for hwnd, pid in matches if _image_name(pid) in BROWSER_IMAGES), 0)
 
     def open(self) -> None:
         """窗口已经开着就前置，否则新开一个应用模式窗口。"""
@@ -146,18 +146,9 @@ class AppWindow:
         )
 
     def close(self) -> None:
-        # 浏览器的启动器进程会立刻退出，把窗口交给另一个浏览器进程，
-        # 所以不能结束记录下来的 pid，要按窗口找到真正持有它的进程。
         hwnd = self._find_hwnd()
-        owner = self._window_owner(hwnd)
-        if owner:
-            subprocess.run(
-                ["taskkill", "/PID", str(owner), "/F", "/T"], capture_output=True
-            )
-        if self.proc is not None and self.proc.poll() is None:
-            subprocess.run(
-                ["taskkill", "/PID", str(self.proc.pid), "/F", "/T"], capture_output=True
-            )
+        if self._window_owner(hwnd):
+            user32.PostMessageW(wintypes.HWND(hwnd), 0x0010, 0, 0)
         self.proc = None
 
     def _window_owner(self, hwnd: int) -> int:

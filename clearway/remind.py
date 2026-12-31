@@ -1,9 +1,4 @@
-"""续费提醒：到期时间来自 config.json 的 remind.expiry，轮询时重新读取配置。
-
-JustMySocks 的 API 只能查流量、查不到到期时间（只有登录态页面有），所以到期日需要
-手动维护；续费后改 config.json 即可，轮询会读到新值，无需重启。
-流量轮询见 traffic.py。
-"""
+"""到期提醒优先使用当前服务的官网日期，本地配置作为后备。"""
 
 from __future__ import annotations
 
@@ -53,16 +48,23 @@ class Reminder:
             self._error = error
             self._last_check = datetime.now().strftime("%Y-%m-%d %H:%M")
 
-    def state(self) -> dict[str, Any]:
+    def state(self, billing=None) -> dict[str, Any]:
         with self._lock:
             settings = dict(self.settings)
             expiry = self._expiry
             source = self._source
             last_check = self._last_check
             error = self._error
+        if billing and billing.get("enabled") and billing.get("due"):
+            remote = _parse_date(billing["due"])
+            if remote:
+                expiry = remote
+                source = "JMS"
+                last_check = billing.get("checked", "")
+                error = ""
         warn_days = settings.get("warn_days", [7, 3, 1])
         days_left = (expiry - date.today()).days if expiry else None
-        warn = days_left is not None and days_left <= max(warn_days)
+        warn = days_left is not None and days_left <= max(warn_days, default=0)
         return {
             "enabled": bool(settings.get("enabled", True)),
             "expiry": expiry.isoformat() if expiry else "",
